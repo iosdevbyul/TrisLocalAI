@@ -17,16 +17,19 @@ class Engine:
         return InferenceResponse(request.model, "ok")
 
 
-def test_resource_limits() -> None:
-    config = Configuration(min_available_memory_bytes=100)
-    for snapshot, expected in (
+@pytest.mark.parametrize(
+    ("snapshot", "expected"),
+    [
         (ResourceSnapshot(100, 10, 0), True),
         (ResourceSnapshot(99, 10, 0), False),
         (ResourceSnapshot(100, 99, 0), False),
         (ResourceSnapshot(100, 10, 99), False),
-    ):
-        manager = ResourceManager(config, lambda value=snapshot: value)
-        assert manager.permits_inference() is expected
+    ],
+)
+def test_resource_limits(snapshot: ResourceSnapshot, expected: bool) -> None:
+    config = Configuration(min_available_memory_bytes=100)
+    manager = ResourceManager(config, lambda: snapshot)
+    assert manager.permits_inference() is expected
 
 
 def test_wait_then_execute() -> None:

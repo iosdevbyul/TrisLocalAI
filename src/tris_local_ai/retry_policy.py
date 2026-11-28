@@ -18,4 +18,5 @@ class RetryPolicy:
             raise ValueError("Attempt must be positive")
         if attempt >= self.max_attempts:
             return None
-        return min(self.max_delay, self.initial_delay * 2 ** min(attempt - 1, 30))
+        multiplier = 1 << min(attempt - 1, 30)
+        return min(self.max_delay, self.initial_delay * multiplier)
