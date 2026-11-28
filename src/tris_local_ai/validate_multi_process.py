@@ -4,6 +4,7 @@ import json
 import platform
 import subprocess
 import sys
+from itertools import pairwise
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
@@ -48,7 +49,7 @@ def evaluate(
     if not complete:
         return {"completed": False, "serialized": False, "fifo": False, "overlap": False}
     ordered = sorted(selected, key=lambda item: item["started"])
-    pairs = list(zip(ordered[:-1], ordered[1:], strict=True))
+    pairs = list(pairwise(ordered))
     return {
         "completed": True,
         "serialized": all(a["finished"] <= b["started"] for a, b in pairs),
