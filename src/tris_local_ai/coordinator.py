@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import socketserver
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -18,7 +19,7 @@ from .request_queue import (
     QueueFull,
     RequestQueue,
 )
-from .resource_manager import ResourceManager
+from .resource_manager import ResourceManager, sample_resources
 from .shared_process_lock import SharedProcessLock, private_state_dir
 
 _MAX_FRAME = 2 * 1024 * 1024
@@ -70,8 +71,11 @@ class _Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = False
     block_on_close = True
 
-    def __init__(self, path: Path, queue: RequestQueue, config: Configuration) -> None:
+    def __init__(
+        self, path: Path, queue: RequestQueue, config: Configuration, engine: AIEngine
+    ) -> None:
         self.queue = queue
+        self.engine = engine
         self.config = config
         super().__init__(str(path), _Handler)
 
@@ -81,8 +85,20 @@ class _Handler(socketserver.StreamRequestHandler):
         server = cast(_Server, self.server)
         self.request.settimeout(5.0)
         try:
-            request = _request(_read(self.rfile))
-            future = server.queue.submit(request)
+            data = _read(self.rfile)
+            if data.get("operation") == "status":
+                status = server.queue.diagnostics.snapshot()
+                status["halted"] = server.queue.halted
+                status["resources"] = asdict(sample_resources())
+                if isinstance(server.engine, ModelLifecycleManager):
+                    status["lifecycle"] = asdict(server.engine.snapshot())
+                self.wfile.write(_encode({"ok": True, "status": status}))
+                return
+            client = data.get("client", "anonymous")
+            if not isinstance(client, str) or not 1 <= len(client) <= 80:
+                raise ValueError("Invalid client label")
+            request = _request(data)
+            future = server.queue.submit(request, client)
             # Wait for admission, not for execution: an active inference is never retried.
             from time import monotonic, sleep
 
@@ -115,11 +131,27 @@ class _Handler(socketserver.StreamRequestHandler):
 
 
 class CoordinatorClient:
-    def __init__(self, config: Configuration | None = None) -> None:
+    def __init__(
+        self, config: Configuration | None = None, client: str = "anonymous"
+    ) -> None:
         self._config = config or Configuration()
+        self._client = client
+
+    def status(self) -> dict[str, Any]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5.0)
+            connection.connect(str(_path(self._config)))
+            connection.sendall(_encode({"operation": "status"}))
+            with connection.makefile("rb") as stream:
+                reply = _read(stream)
+        status = reply.get("status")
+        if reply.get("ok") is not True or not isinstance(status, dict):
+            raise LocalAIError("Status unavailable")
+        return status
 
     def infer(self, request: InferenceRequest) -> InferenceResponse:
         payload = _encode({
+            "client": self._client,
             "model": request.model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
             "format": request.format,
@@ -180,7 +212,7 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
         )
         clean = False
         try:
-            with _Server(path, queue, config) as server:
+            with _Server(path, queue, config, managed_engine) as server:
                 path.chmod(0o600)
                 try:
                     server.serve_forever()
@@ -196,8 +228,12 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local inference coordinator")
-    parser.parse_args()
-    serve(Configuration())
+    parser.add_argument("command", choices=("serve", "status"), nargs="?", default="serve")
+    args = parser.parse_args()
+    if args.command == "status":
+        print(json.dumps(CoordinatorClient().status(), indent=2))
+    else:
+        serve(Configuration())
 
 
 if __name__ == "__main__":

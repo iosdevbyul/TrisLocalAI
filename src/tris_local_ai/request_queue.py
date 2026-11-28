@@ -6,6 +6,7 @@ from threading import Lock, Thread
 from time import monotonic, sleep
 from typing import NamedTuple
 
+from .diagnostics import Diagnostics
 from .engine import AIEngine, InferenceRequest, InferenceResponse
 from .exceptions import LocalAIError
 from .retry_policy import RetryPolicy
@@ -27,6 +28,7 @@ class _Job(NamedTuple):
     request: InferenceRequest
     future: Future[InferenceResponse]
     deadline: float
+    request_id: str
 
 
 class RequestQueue:
@@ -37,6 +39,7 @@ class RequestQueue:
     ) -> None:
         if max_pending < 1:
             raise ValueError("max_pending must be positive")
+        self.diagnostics = Diagnostics()
         self._engine = engine
         self._admission = admission
         self._queue_timeout = queue_timeout
@@ -49,14 +52,20 @@ class RequestQueue:
         self._worker = Thread(target=self._run, name="tris-local-ai-worker")
         self._worker.start()
 
-    def submit(self, request: InferenceRequest) -> Future[InferenceResponse]:
+    def submit(
+        self, request: InferenceRequest, client: str = "anonymous"
+    ) -> Future[InferenceResponse]:
         with self._guard:
             if self._closed or self._halted:
                 raise CoordinatorUnavailable("Coordinator is not accepting inference")
             future: Future[InferenceResponse] = Future()
+            request_id = self.diagnostics.submitted(client, request.model)
             try:
-                self._queue.put_nowait(_Job(request, future, monotonic() + self._queue_timeout))
+                self._queue.put_nowait(
+                    _Job(request, future, monotonic() + self._queue_timeout, request_id)
+                )
             except Full as exc:
+                self.diagnostics.finished(request_id, "rejected", "QueueFull")
                 raise QueueFull("Inference queue is full") from exc
             return future
 
@@ -67,27 +76,41 @@ class RequestQueue:
                 if job is None:
                     return
                 if not self._await_admission(job):
+                    if job.future.cancelled():
+                        self.diagnostics.finished(job.request_id, "cancelled")
+                    else:
+                        error = job.future.exception()
+                        self.diagnostics.finished(job.request_id, "rejected", type(error).__name__)
                     continue
                 if not job.future.set_running_or_notify_cancel():
+                    self.diagnostics.finished(job.request_id, "cancelled")
                     continue
                 with self._guard:
                     halted = self._halted
                 if halted:
+                    self.diagnostics.finished(job.request_id, "rejected", "CoordinatorUnavailable")
                     job.future.set_exception(CoordinatorUnavailable("Inference outcome unknown"))
                     continue
+                self.diagnostics.state(job.request_id, "running")
                 try:
                     response = self._engine.infer(job.request)
                 except Exception as exc:  # noqa: BLE001 - fail closed for any engine error.
                     with self._guard:
                         self._halted = True
+                    self.diagnostics.finished(job.request_id, "failed", type(exc).__name__)
                     job.future.set_exception(exc)
                 else:
+                    self.diagnostics.finished(
+                        job.request_id, "completed", prompt_tokens=response.prompt_tokens,
+                        completion_tokens=response.completion_tokens,
+                    )
                     job.future.set_result(response)
             finally:
                 self._queue.task_done()
 
     def _await_admission(self, job: _Job) -> bool:
         failures = 0
+        self.diagnostics.state(job.request_id, "waiting_resources")
         while not job.future.cancelled():
             with self._guard:
                 halted = self._halted
@@ -108,6 +131,10 @@ class RequestQueue:
                     if job.future.set_running_or_notify_cancel():
                         job.future.set_exception(CoordinatorUnavailable("Resource probe failed"))
                     return False
+            except Exception as exc:  # noqa: BLE001 - keep worker alive on probe failures.
+                if job.future.set_running_or_notify_cancel():
+                    job.future.set_exception(CoordinatorUnavailable(type(exc).__name__))
+                return False
             else:
                 failures = 0
                 if permitted:
