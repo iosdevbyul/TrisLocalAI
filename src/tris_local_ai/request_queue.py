@@ -1,11 +1,14 @@
 """Bounded FIFO admission with one inference worker."""
+from collections.abc import Callable
 from concurrent.futures import Future
 from queue import Full, Queue
 from threading import Lock, Thread
+from time import monotonic, sleep
 from typing import NamedTuple
 
 from .engine import AIEngine, InferenceRequest, InferenceResponse
 from .exceptions import LocalAIError
+from .retry_policy import RetryPolicy
 
 
 class QueueFull(LocalAIError):
@@ -23,13 +26,22 @@ class CoordinatorUnavailable(LocalAIError):
 class _Job(NamedTuple):
     request: InferenceRequest
     future: Future[InferenceResponse]
+    deadline: float
 
 
 class RequestQueue:
-    def __init__(self, engine: AIEngine, max_pending: int = 32) -> None:
+    def __init__(
+        self, engine: AIEngine, max_pending: int = 32,
+        admission: Callable[[], bool] | None = None,
+        queue_timeout: float = 1800.0, poll_seconds: float = 1.0,
+    ) -> None:
         if max_pending < 1:
             raise ValueError("max_pending must be positive")
         self._engine = engine
+        self._admission = admission
+        self._queue_timeout = queue_timeout
+        self._poll_seconds = poll_seconds
+        self._retry = RetryPolicy()
         self._queue: Queue[_Job | None] = Queue(maxsize=max_pending)
         self._guard = Lock()
         self._closed = False
@@ -43,7 +55,7 @@ class RequestQueue:
                 raise CoordinatorUnavailable("Coordinator is not accepting inference")
             future: Future[InferenceResponse] = Future()
             try:
-                self._queue.put_nowait(_Job(request, future))
+                self._queue.put_nowait(_Job(request, future, monotonic() + self._queue_timeout))
             except Full as exc:
                 raise QueueFull("Inference queue is full") from exc
             return future
@@ -54,6 +66,8 @@ class RequestQueue:
             try:
                 if job is None:
                     return
+                if not self._await_admission(job):
+                    continue
                 if not job.future.set_running_or_notify_cancel():
                     continue
                 with self._guard:
@@ -71,6 +85,38 @@ class RequestQueue:
                     job.future.set_result(response)
             finally:
                 self._queue.task_done()
+
+    def _await_admission(self, job: _Job) -> bool:
+        failures = 0
+        while not job.future.cancelled():
+            with self._guard:
+                halted = self._halted
+            if halted or monotonic() >= job.deadline:
+                if job.future.set_running_or_notify_cancel():
+                    error = (
+                        CoordinatorUnavailable("Inference outcome unknown") if halted
+                        else QueueExpired("Queue deadline expired")
+                    )
+                    job.future.set_exception(error)
+                return False
+            try:
+                permitted = self._admission is None or self._admission()
+            except OSError:
+                failures += 1
+                delay = self._retry.delay(failures)
+                if delay is None:
+                    if job.future.set_running_or_notify_cancel():
+                        job.future.set_exception(CoordinatorUnavailable("Resource probe failed"))
+                    return False
+            else:
+                failures = 0
+                if permitted:
+                    if monotonic() < job.deadline:
+                        return True
+                    continue
+                delay = self._poll_seconds
+            sleep(min(delay, max(0.0, job.deadline - monotonic())))
+        return False
 
     @property
     def halted(self) -> bool:
