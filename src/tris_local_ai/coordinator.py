@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import signal
 import socket
 import socketserver
 from dataclasses import asdict
@@ -13,6 +14,7 @@ from .engine import AIEngine, InferenceRequest, InferenceResponse, Message
 from .exceptions import LocalAIError
 from .model_lifecycle import ModelLifecycleManager
 from .ollama_client import OllamaClient
+from .recovery import recover
 from .request_queue import (
     CoordinatorUnavailable,
     QueueExpired,
@@ -209,6 +211,7 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
             admission=ResourceManager(config).permits_inference if engine is None else None,
             queue_timeout=config.queue_timeout,
             poll_seconds=config.resource_poll_seconds,
+            journal=directory / "diagnostics.jsonl",
         )
         clean = False
         try:
@@ -217,7 +220,7 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
                 try:
                     server.serve_forever()
                 except KeyboardInterrupt:
-                    pass
+                    queue.stop_accepting()
             clean = True
         finally:
             queue.close()
@@ -226,13 +229,29 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
                 marker.unlink(missing_ok=True)
 
 
+def _terminate(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local inference coordinator")
-    parser.add_argument("command", choices=("serve", "status"), nargs="?", default="serve")
+    parser.add_argument("command", choices=("serve", "status", "recover", "health"), nargs="?", default="serve")
+    parser.add_argument("--confirm-ollama-idle", action="store_true")
     args = parser.parse_args()
     if args.command == "status":
         print(json.dumps(CoordinatorClient().status(), indent=2))
+    elif args.command == "recover":
+        print(json.dumps({"recovered": recover(
+            Configuration(), confirmed_idle=args.confirm_ollama_idle
+        )}))
+    elif args.command == "health":
+        status = CoordinatorClient().status()
+        version = OllamaClient().version()
+        healthy = not status["halted"] and not status["journal_error"]
+        print(json.dumps({"healthy": healthy, "ollama_version": version}))
+        raise SystemExit(0 if healthy else 1)
     else:
+        signal.signal(signal.SIGTERM, _terminate)
         serve(Configuration())
 
 

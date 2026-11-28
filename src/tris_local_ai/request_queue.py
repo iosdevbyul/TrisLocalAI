@@ -1,6 +1,7 @@
 """Bounded FIFO admission with one inference worker."""
 from collections.abc import Callable
 from concurrent.futures import Future
+from pathlib import Path
 from queue import Full, Queue
 from threading import Lock, Thread
 from time import monotonic, sleep
@@ -36,10 +37,11 @@ class RequestQueue:
         self, engine: AIEngine, max_pending: int = 32,
         admission: Callable[[], bool] | None = None,
         queue_timeout: float = 1800.0, poll_seconds: float = 1.0,
+        journal: Path | None = None,
     ) -> None:
         if max_pending < 1:
             raise ValueError("max_pending must be positive")
-        self.diagnostics = Diagnostics()
+        self.diagnostics = Diagnostics(journal=journal)
         self._engine = engine
         self._admission = admission
         self._queue_timeout = queue_timeout
@@ -150,10 +152,12 @@ class RequestQueue:
         with self._guard:
             return self._halted
 
-    def close(self) -> None:
+    def stop_accepting(self) -> None:
         with self._guard:
-            if self._closed:
-                return
             self._closed = True
-        self._queue.put(None)
-        self._worker.join()
+
+    def close(self) -> None:
+        self.stop_accepting()
+        if self._worker.is_alive():
+            self._queue.put(None)
+            self._worker.join()

@@ -1,8 +1,11 @@
 """Bounded, thread-safe metadata-only inference diagnostics."""
+import json
+import os
 from collections import deque
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 from uuid import uuid4
 
@@ -30,10 +33,12 @@ class RequestRecord:
 
 
 class Diagnostics:
-    def __init__(self, history_size: int = 100) -> None:
+    def __init__(self, history_size: int = 100, journal: Path | None = None) -> None:
         if history_size < 1:
             raise ValueError("History size must be positive")
         self._lock = Lock()
+        self._journal = journal
+        self._journal_error = False
         self._live: dict[str, RequestRecord] = {}
         self._history: deque[RequestRecord] = deque(maxlen=history_size)
         self._counts: dict[str, int] = {}
@@ -64,6 +69,23 @@ class Diagnostics:
             record.completion_tokens = completion_tokens
             self._history.append(record)
             self._counts[state] = self._counts.get(state, 0) + 1
+            self._persist(record)
+
+    def _persist(self, record: RequestRecord) -> None:
+        if self._journal is None:
+            return
+        entry = record.snapshot(monotonic())
+        entry["recorded_at_unix"] = time()
+        try:
+            fd = os.open(
+                self._journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(fd, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, allow_nan=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        except (OSError, ValueError):
+            self._journal_error = True
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -72,4 +94,5 @@ class Diagnostics:
                 "live": [record.snapshot(now) for record in self._live.values()],
                 "history": [record.snapshot(now) for record in self._history],
                 "counts": dict(self._counts),
+                "journal_error": self._journal_error,
             }
