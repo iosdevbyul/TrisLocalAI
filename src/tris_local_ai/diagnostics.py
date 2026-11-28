@@ -81,7 +81,7 @@ class Diagnostics:
                 self._journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600
             )
             with os.fdopen(fd, "a", encoding="utf-8") as stream:
-                stream.write(json.dumps(entry, allow_nan=False) + "\\n")
+                stream.write(json.dumps(entry, allow_nan=False) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
         except (OSError, ValueError):
