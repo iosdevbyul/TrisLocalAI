@@ -46,7 +46,7 @@ class ModelLifecycleManager:
             self._active = request.model
         try:
             response = self._client._infer(request, self._keep_alive)
-        except Exception:  # noqa: BLE001 - preserve unknown outcome for arbitrary transport errors.
+        except Exception:
             with self._lock:
                 self._state = LifecycleState.UNKNOWN
             raise
