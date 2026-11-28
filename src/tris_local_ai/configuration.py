@@ -19,10 +19,13 @@ class Configuration:
     max_parallel_requests: int = 1
     request_timeout: float = 300.0
     queue_timeout: float = 1800.0
+    model_keep_alive_seconds: int = 300
 
     def __post_init__(self) -> None:
         if self.max_parallel_requests != 1:
             raise ValueError("Only serialized inference is supported initially")
+        if self.model_keep_alive_seconds < 1:
+            raise ValueError("Model keep-alive must be positive")
         if not self.model.strip():
             raise ValueError("Model cannot be empty")
         if self.request_timeout <= 0 or self.queue_timeout <= 0:

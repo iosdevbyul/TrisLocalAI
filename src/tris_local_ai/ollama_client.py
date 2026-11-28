@@ -93,6 +93,11 @@ class OllamaClient:
         return self._models("/api/ps")
 
     def infer(self, request: InferenceRequest) -> InferenceResponse:
+        return self._infer(request, None)
+
+    def _infer(
+        self, request: InferenceRequest, keep_alive: int | None
+    ) -> InferenceResponse:
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": [
@@ -101,6 +106,8 @@ class OllamaClient:
             ],
             "stream": False,
         }
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
         if request.format is not None:
             payload["format"] = request.format
         result = self._call("/api/chat", payload)
