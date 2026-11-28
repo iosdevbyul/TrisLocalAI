@@ -10,6 +10,7 @@ from typing import Any, Protocol, cast
 from .configuration import Configuration
 from .engine import AIEngine, InferenceRequest, InferenceResponse, Message
 from .exceptions import LocalAIError
+from .model_lifecycle import ModelLifecycleManager
 from .ollama_client import OllamaClient
 from .request_queue import (
     CoordinatorUnavailable,
@@ -166,7 +167,11 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
         # Persist the crash marker before accepting requests.
         fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
-        queue = RequestQueue(engine if engine is not None else OllamaClient(config))
+        managed_engine = (
+            engine if engine is not None
+            else ModelLifecycleManager(OllamaClient(config), config.model_keep_alive_seconds)
+        )
+        queue = RequestQueue(managed_engine)
         clean = False
         try:
             with _Server(path, queue, config) as server:
