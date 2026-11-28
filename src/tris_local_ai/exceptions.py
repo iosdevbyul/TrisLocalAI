@@ -1,0 +1,19 @@
+"""Transport and protocol errors."""
+
+
+class LocalAIError(Exception):
+    """Base inference error."""
+
+
+class TransportError(LocalAIError):
+    """Request failed; execution outcome may be unknown."""
+
+
+class HTTPError(LocalAIError):
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"Ollama HTTP status {status}")
+
+
+class ProtocolError(LocalAIError):
+    """Unexpected response from the engine."""
