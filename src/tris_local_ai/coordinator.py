@@ -18,6 +18,7 @@ from .request_queue import (
     QueueFull,
     RequestQueue,
 )
+from .resource_manager import ResourceManager
 from .shared_process_lock import SharedProcessLock, private_state_dir
 
 _MAX_FRAME = 2 * 1024 * 1024
@@ -171,7 +172,12 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
             engine if engine is not None
             else ModelLifecycleManager(OllamaClient(config), config.model_keep_alive_seconds)
         )
-        queue = RequestQueue(managed_engine)
+        queue = RequestQueue(
+            managed_engine,
+            admission=ResourceManager(config).permits_inference if engine is None else None,
+            queue_timeout=config.queue_timeout,
+            poll_seconds=config.resource_poll_seconds,
+        )
         clean = False
         try:
             with _Server(path, queue, config) as server:

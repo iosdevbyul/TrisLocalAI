@@ -20,12 +20,20 @@ class Configuration:
     request_timeout: float = 300.0
     queue_timeout: float = 1800.0
     model_keep_alive_seconds: int = 300
+    min_available_memory_bytes: int = 1073741824
+    max_cpu_percent: float = 90.0
+    max_swap_percent: float = 90.0
+    resource_poll_seconds: float = 1.0
 
     def __post_init__(self) -> None:
         if self.max_parallel_requests != 1:
             raise ValueError("Only serialized inference is supported initially")
         if self.model_keep_alive_seconds < 1:
             raise ValueError("Model keep-alive must be positive")
+        if self.min_available_memory_bytes < 0 or self.resource_poll_seconds <= 0:
+            raise ValueError("Invalid resource limits")
+        if not 0 < self.max_cpu_percent <= 100 or not 0 < self.max_swap_percent <= 100:
+            raise ValueError("Invalid resource percentage")
         if not self.model.strip():
             raise ValueError("Model cannot be empty")
         if self.request_timeout <= 0 or self.queue_timeout <= 0:
