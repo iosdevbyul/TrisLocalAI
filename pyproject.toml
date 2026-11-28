@@ -9,6 +9,12 @@ description = "Shared local AI inference coordination"
 requires-python = ">=3.11"
 dependencies = ["psutil>=6,<8"]
 
+[project.scripts]
+tris-local-ai = "tris_local_ai.coordinator:main"
+tris-local-ai-validate = "tris_local_ai.validate_multi_process:main"
+tris-local-ai-soak = "tris_local_ai.soak:main"
+tris-local-ai-service = "tris_local_ai.service:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.9", "mypy>=1.13", "types-psutil", "build>=1.2"]
 
