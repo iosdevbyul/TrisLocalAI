@@ -5,7 +5,7 @@ from threading import Lock, Thread
 from typing import NamedTuple
 
 from .engine import AIEngine, InferenceRequest, InferenceResponse
-from .exceptions import HTTPError, LocalAIError, ProtocolError
+from .exceptions import LocalAIError
 
 
 class QueueFull(LocalAIError):
@@ -63,12 +63,7 @@ class RequestQueue:
                     continue
                 try:
                     response = self._engine.infer(job.request)
-                except (HTTPError, ProtocolError) as exc:
-                    # A server-side failure may still leave work running; fail closed.
-                    with self._guard:
-                        self._halted = True
-                    job.future.set_exception(exc)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - fail closed for any engine error.
                     with self._guard:
                         self._halted = True
                     job.future.set_exception(exc)

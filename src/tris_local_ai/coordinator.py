@@ -12,7 +12,10 @@ from .engine import AIEngine, InferenceRequest, InferenceResponse, Message
 from .exceptions import LocalAIError
 from .ollama_client import OllamaClient
 from .request_queue import (
-    CoordinatorUnavailable, QueueExpired, QueueFull, RequestQueue,
+    CoordinatorUnavailable,
+    QueueExpired,
+    QueueFull,
+    RequestQueue,
 )
 from .shared_process_lock import SharedProcessLock, private_state_dir
 
@@ -25,7 +28,7 @@ def _read(stream: BinaryIO) -> dict[str, Any]:
         raise ValueError("Invalid IPC frame")
     result = json.loads(raw)
     if not isinstance(result, dict):
-        raise ValueError("Expected object")
+        raise TypeError("Expected object")
     return result
 
 
@@ -39,11 +42,11 @@ def _encode(data: dict[str, Any]) -> bytes:
 def _request(data: dict[str, Any]) -> InferenceRequest:
     model, messages, output_format = data.get("model"), data.get("messages"), data.get("format")
     if not isinstance(model, str) or not isinstance(messages, list):
-        raise ValueError("Invalid request")
+        raise TypeError("Invalid request")
     parsed: list[Message] = []
     for item in messages:
         if not isinstance(item, dict):
-            raise ValueError("Invalid message")
+            raise TypeError("Invalid message")
         role, content = item.get("role"), item.get("content")
         if role not in ("system", "user", "assistant") or not isinstance(content, str):
             raise ValueError("Invalid message")
@@ -94,9 +97,9 @@ class _Handler(socketserver.StreamRequestHandler):
             encoded = _encode(reply)
         except (QueueFull, QueueExpired, CoordinatorUnavailable) as exc:
             encoded = _encode({"ok": False, "error": type(exc).__name__})
-        except (ValueError, UnicodeError):
+        except (TypeError, ValueError, UnicodeError):
             encoded = _encode({"ok": False, "error": "InvalidRequest"})
-        except Exception:
+        except Exception:  # noqa: BLE001 - IPC boundary must redact arbitrary engine errors.
             encoded = _encode({"ok": False, "error": "InferenceFailed"})
         try:
             self.wfile.write(encoded)
@@ -124,7 +127,7 @@ class CoordinatorClient:
                 connection.sendall(payload)
                 with connection.makefile("rb") as stream:
                     reply = _read(stream)
-        except (OSError, ValueError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
             raise CoordinatorUnavailable("IPC failed; inference outcome may be unknown") from exc
         if reply.get("ok") is not True:
             error = reply.get("error")

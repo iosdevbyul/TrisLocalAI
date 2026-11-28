@@ -54,16 +54,15 @@ def test_fifo_and_cancel() -> None:
 def test_lock_excludes_other_process(tmp_path: Path) -> None:
     path = tmp_path / "state"
     with SharedProcessLock(path):
-        with pytest.raises(CoordinatorAlreadyRunning):
-            with SharedProcessLock(path):
-                pass
+        with pytest.raises(CoordinatorAlreadyRunning), SharedProcessLock(path):
+            pass
         code = (
             "import sys; from pathlib import Path; "
             "from tris_local_ai.shared_process_lock import SharedProcessLock; "
             "SharedProcessLock(Path(sys.argv[1])).__enter__()"
         )
         result = subprocess.run(
-            [sys.executable, "-c", code, str(path)], capture_output=True, timeout=10
+            [sys.executable, "-c", code, str(path)], check=False, capture_output=True, timeout=10
         )
         assert result.returncode != 0
         assert b"CoordinatorAlreadyRunning" in result.stderr
