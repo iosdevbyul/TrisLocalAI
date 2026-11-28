@@ -5,7 +5,7 @@ import os
 import socket
 import socketserver
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, Protocol, cast
 
 from .configuration import Configuration
 from .engine import AIEngine, InferenceRequest, InferenceResponse, Message
@@ -22,7 +22,11 @@ from .shared_process_lock import SharedProcessLock, private_state_dir
 _MAX_FRAME = 2 * 1024 * 1024
 
 
-def _read(stream: BinaryIO) -> dict[str, Any]:
+class _Readable(Protocol):
+    def readline(self, size: int, /) -> bytes: ...
+
+
+def _read(stream: _Readable) -> dict[str, Any]:
     raw = stream.readline(_MAX_FRAME + 1)
     if not raw or len(raw) > _MAX_FRAME or not raw.endswith(b"\n"):
         raise ValueError("Invalid IPC frame")
