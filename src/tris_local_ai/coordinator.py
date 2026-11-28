@@ -1,0 +1,186 @@
+"""Local IPC coordinator. Only the service owns the inference engine."""
+import argparse
+import json
+import os
+import socket
+import socketserver
+from pathlib import Path
+from typing import Any, BinaryIO, cast
+
+from .configuration import Configuration
+from .engine import AIEngine, InferenceRequest, InferenceResponse, Message
+from .exceptions import LocalAIError
+from .ollama_client import OllamaClient
+from .request_queue import (
+    CoordinatorUnavailable, QueueExpired, QueueFull, RequestQueue,
+)
+from .shared_process_lock import SharedProcessLock, private_state_dir
+
+_MAX_FRAME = 2 * 1024 * 1024
+
+
+def _read(stream: BinaryIO) -> dict[str, Any]:
+    raw = stream.readline(_MAX_FRAME + 1)
+    if not raw or len(raw) > _MAX_FRAME or not raw.endswith(b"\n"):
+        raise ValueError("Invalid IPC frame")
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("Expected object")
+    return result
+
+
+def _encode(data: dict[str, Any]) -> bytes:
+    raw = json.dumps(data, allow_nan=False).encode() + b"\n"
+    if len(raw) > _MAX_FRAME:
+        raise ValueError("IPC frame too large")
+    return raw
+
+
+def _request(data: dict[str, Any]) -> InferenceRequest:
+    model, messages, output_format = data.get("model"), data.get("messages"), data.get("format")
+    if not isinstance(model, str) or not isinstance(messages, list):
+        raise ValueError("Invalid request")
+    parsed: list[Message] = []
+    for item in messages:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid message")
+        role, content = item.get("role"), item.get("content")
+        if role not in ("system", "user", "assistant") or not isinstance(content, str):
+            raise ValueError("Invalid message")
+        parsed.append(Message(role, content))
+    if output_format is not None and output_format != "json" and not isinstance(output_format, dict):
+        raise ValueError("Invalid output format")
+    return InferenceRequest(model, tuple(parsed), output_format)
+
+
+def _path(config: Configuration) -> Path:
+    return config.state_dir / "coordinator.sock"
+
+
+class _Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = False
+    block_on_close = True
+
+    def __init__(self, path: Path, queue: RequestQueue, config: Configuration) -> None:
+        self.queue = queue
+        self.config = config
+        super().__init__(str(path), _Handler)
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        server = cast(_Server, self.server)
+        self.request.settimeout(5.0)
+        try:
+            request = _request(_read(self.rfile))
+            future = server.queue.submit(request)
+            # Wait for admission, not for execution: an active inference is never retried.
+            from time import monotonic, sleep
+
+            deadline = monotonic() + server.config.queue_timeout
+            while not future.running() and not future.done():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    if future.cancel():
+                        raise QueueExpired("Queue deadline expired")
+                    break
+                sleep(min(0.02, remaining))
+            response = future.result()
+            reply: dict[str, Any] = {
+                "ok": True, "model": response.model, "content": response.content,
+                "prompt_tokens": response.prompt_tokens,
+                "completion_tokens": response.completion_tokens,
+            }
+            encoded = _encode(reply)
+        except (QueueFull, QueueExpired, CoordinatorUnavailable) as exc:
+            encoded = _encode({"ok": False, "error": type(exc).__name__})
+        except (ValueError, UnicodeError):
+            encoded = _encode({"ok": False, "error": "InvalidRequest"})
+        except Exception:
+            encoded = _encode({"ok": False, "error": "InferenceFailed"})
+        try:
+            self.wfile.write(encoded)
+        except OSError:
+            # The client disconnected; never replay an accepted inference.
+            pass
+
+
+class CoordinatorClient:
+    def __init__(self, config: Configuration | None = None) -> None:
+        self._config = config or Configuration()
+
+    def infer(self, request: InferenceRequest) -> InferenceResponse:
+        payload = _encode({
+            "model": request.model,
+            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            "format": request.format,
+        })
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(
+                    self._config.queue_timeout + self._config.request_timeout + 10
+                )
+                connection.connect(str(_path(self._config)))
+                connection.sendall(payload)
+                with connection.makefile("rb") as stream:
+                    reply = _read(stream)
+        except (OSError, ValueError) as exc:
+            raise CoordinatorUnavailable("IPC failed; inference outcome may be unknown") from exc
+        if reply.get("ok") is not True:
+            error = reply.get("error")
+            if error == "QueueFull":
+                raise QueueFull("Inference queue is full")
+            if error == "QueueExpired":
+                raise QueueExpired("Queue deadline expired")
+            if error == "CoordinatorUnavailable":
+                raise CoordinatorUnavailable("Coordinator halted")
+            raise LocalAIError("Coordinator rejected or failed inference")
+        model, content = reply.get("model"), reply.get("content")
+        if not isinstance(model, str) or not isinstance(content, str):
+            raise LocalAIError("Invalid IPC response")
+        return InferenceResponse(
+            model, content, reply.get("prompt_tokens"), reply.get("completion_tokens")
+        )
+
+
+def serve(config: Configuration, engine: AIEngine | None = None) -> None:
+    directory = private_state_dir(config.state_dir)
+    with SharedProcessLock(directory):
+        path = _path(config)
+        marker = directory / "unclean-shutdown"
+        if marker.exists():
+            raise CoordinatorUnavailable(
+                "Previous coordinator did not shut down cleanly; verify Ollama idle before recovery"
+            )
+        if path.exists() or path.is_symlink():
+            if not path.is_socket():
+                raise RuntimeError("Refusing to remove non-socket path")
+            path.unlink()
+        # Persist the crash marker before accepting requests.
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        queue = RequestQueue(engine if engine is not None else OllamaClient(config))
+        clean = False
+        try:
+            with _Server(path, queue, config) as server:
+                path.chmod(0o600)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+            clean = True
+        finally:
+            queue.close()
+            path.unlink(missing_ok=True)
+            if clean and not queue.halted:
+                marker.unlink(missing_ok=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the local inference coordinator")
+    parser.parse_args()
+    serve(Configuration())
+
+
+if __name__ == "__main__":
+    main()
