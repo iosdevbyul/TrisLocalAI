@@ -24,7 +24,7 @@ def main() -> None:
         print(f"Round {index + 1}/{args.rounds}: running", flush=True)
         try:
             passed = validate(args.output_dir / f"round-{index + 1:03}.json", args.model)
-        except Exception as exc:  # noqa: BLE001 - record infrastructure failure and stop.
+        except Exception as exc:
             (args.output_dir / "summary.json").write_text(
                 json.dumps({
                     "requested_rounds": args.rounds, "completed_rounds": completed,
