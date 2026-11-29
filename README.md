@@ -238,3 +238,41 @@ guarantee that every request has a complete sample. Legacy clients and
 disabled telemetry retain optional metadata semantics.
 
 Reservation grants include a server monotonic deadline and a unique release token. The client rejects an already-expired grant before entering the workload body. Release requires the token on the original connection; exceptional parent exit shuts down the socket even if inherited by a fork. This is cooperative coordination, not an OS-level lease revocation: a paused or uncooperative process can continue until stopped by its owner, and uncertainty must remain halted.
+
+
+## Compute reservation lease
+
+Long-running workloads should use the additive protocol-v2 capability
+`compute_reservation_lease` and the public immutable `ComputeLease`:
+
+```python
+from tris_local_ai import ComputeLease, Configuration
+from tris_local_ai.coordinator import CoordinatorClient
+
+client = CoordinatorClient(Configuration.load(), client="training")
+with client.reserve_compute_lease("ml-training") as lease:
+    assert isinstance(lease, ComputeLease)
+    print(lease.request_id, lease.workload, lease.max_seconds)
+    print(lease.deadline_monotonic, lease.remaining_seconds(), lease.expired)
+    # Start only work that can finish AND join all workers before the deadline.
+```
+
+`reserve_compute(workload)` continues to yield a string request ID, and both
+APIs share the same negotiation, FIFO, marker and release-token logic.
+The lease API requires the new capability on the reservation connection
+before submitting work. Older PR #14 coordinators remain usable through
+the ID-only API; the lease API rejects them before submitting a reservation.
+
+The deadline is assigned by the coordinator at grant time, not recomputed
+from receipt time or the client's configuration. `max_seconds` is the
+server-granted maximum duration, not remaining time. The monotonic timestamp
+is meaningful only on the same host during the current boot; do not use it
+as a calendar timestamp or persisted cross-restart deadline. The lease is a
+timing snapshot, not proof of coordinator health or ongoing ownership.
+No renewal, heartbeat, worker cancellation or new retry behavior is added.
+
+Applications must choose a shutdown margin, bound each unit of work by its
+remaining budget, and stop and join every worker before returning normally.
+A deadline check alone cannot interrupt an unbounded model.fit call.
+If completion is uncertain, do not assert successful release or retry
+automatically. The existing fail-closed recovery contract still applies.

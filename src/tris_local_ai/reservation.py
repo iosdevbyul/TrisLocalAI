@@ -1,7 +1,31 @@
 """Cooperative exclusive external compute grant. No work is executed here."""
 from concurrent.futures import Future
+from dataclasses import dataclass
 from threading import Event, Lock
 from time import monotonic
+
+
+@dataclass(frozen=True, slots=True)
+class ComputeLease:
+    """Server-issued deadline for a cooperative reservation on this host.
+
+    This is timing information, not proof that the coordinator remains healthy.
+    The deadline does not extend and is not a wall-clock timestamp.
+    """
+
+    request_id: str
+    workload: str
+    max_seconds: float
+    deadline_monotonic: float
+
+    def remaining_seconds(self) -> float:
+        """Return the nonnegative remaining budget on the host monotonic clock."""
+        return max(0.0, self.deadline_monotonic - monotonic())
+
+    @property
+    def expired(self) -> bool:
+        """Whether the local clock has reached the server-issued deadline."""
+        return self.remaining_seconds() <= 0
 
 
 class Reservation:
