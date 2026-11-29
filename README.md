@@ -136,3 +136,38 @@ Status exposes the configured policy, not measured actual CPU threads or GPU
 usage. Ollama runner settings are provider requests, not OS enforcement.
 Actual backend behavior must be checked on the target machine. Python
 training thread settings remain the external application's responsibility.
+
+## Model identity verification
+
+Research callers can opt in to identity verification, with or without an
+expected digest. Use the complete SHA-256 digest, not a shortened model ID:
+
+    request = InferenceRequest(
+        config.model, messages,
+        expected_model_digest=recorded_digest,
+        require_model_identity=True,
+    )
+    response = client.infer(request)
+    print(response.model_digest, response.ollama_version)
+
+The optional operator config.toml key expected_model_digest pins the configured
+model for every managed chat request, even old clients. Omitted pins and
+requirements retain legacy behavior without extra identity probes.
+Digests accept 64 hex characters, optionally prefixed by sha256:, and are
+returned as lowercase hex. The additive v2 model_identity capability must be
+negotiated for callers that require it.
+
+Inside the exclusive inference slot, the adapter reads installed model identity
+(/api/tags), any existing resident identity (/api/ps), and Ollama version.
+It checks the tag, resident digest and version again after completed chat.
+The resident model must be observed after the request. A pre-dispatch failure
+raises ModelIdentityRejected without halting; a post-dispatch verification
+failure raises ModelIdentityUnverified, discards the result and halts the
+coordinator. Do not automatically replay either error. Verified digest and
+version are returned and journaled; legacy unverified metadata is None.
+
+These are before/after observations, not an atomic attestation of model weights.
+Operators must prevent external model mutations, Ollama upgrades and direct
+inference during research. Matching digests do not guarantee deterministic
+generation. The optional pin also rejects direct generate calls rather than
+bypassing verification.

@@ -97,3 +97,12 @@ The initial exclusive policy prevents overlap only for cooperating clients.
 Real target-host validation with bounded external work, concurrent inference,
 normal release, and isolated failure/recovery is required before enabling it
 in production. Existing inference-only clients remain supported.
+
+## Model identity acceptance
+
+Use a complete digest from Ollama's /api/tags and explicitly require model
+identity in a real chat request. Verify returned digest/version and journal
+metadata. Try a different valid digest and confirm zero chat dispatches and
+a healthy coordinator. Never change or pull a model during active production
+work to simulate post-dispatch mismatch; use the fake transport tests.
+A pinned operator configuration requires a coordinated restart.
