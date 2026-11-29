@@ -37,11 +37,13 @@ from .request_queue import (
     QueueFull,
     RequestQueue,
 )
+from .reservation import ComputeLease
 from .resource_manager import ResourceManager, sample_resources
 from .shared_process_lock import SharedProcessLock, private_state_dir
 
 _MAX_FRAME = 2 * 1024 * 1024
 _RESERVATION_CAPABILITY = "external_compute_reservation"
+_LEASE_CAPABILITY = "compute_reservation_lease"
 _EXECUTION_POLICY_CAPABILITY = "execution_policy"
 _MODEL_IDENTITY_CAPABILITY = "model_identity"
 _EXECUTION_TIMEOUT_CAPABILITY = "execution_timeout"
@@ -123,6 +125,7 @@ def _contract(config: Configuration) -> dict[str, Any]:
         "capabilities": [
             *CAPABILITIES, _RESERVATION_CAPABILITY, _EXECUTION_POLICY_CAPABILITY,
             _MODEL_IDENTITY_CAPABILITY, _EXECUTION_TIMEOUT_CAPABILITY, "resource_telemetry",
+            _LEASE_CAPABILITY,
         ],
         "telemetry_interval_seconds": config.telemetry_interval_seconds,
         "max_execution_timeout_seconds": min(config.request_timeout, 86400),
@@ -134,6 +137,30 @@ def _contract(config: Configuration) -> dict[str, Any]:
         "max_context_tokens": config.max_context_tokens,
         "max_prediction_tokens": config.max_prediction_tokens,
     }
+
+
+def _parse_compute_lease(
+    grant: dict[str, Any], identifier: str, workload: str,
+) -> ComputeLease:
+    deadline = grant.get("deadline_monotonic")
+    maximum = grant.get("max_seconds")
+    try:
+        if (
+            not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
+            or not isinstance(maximum, (int, float)) or isinstance(maximum, bool)
+        ):
+            raise ValueError("Invalid reservation timing types")
+        deadline = float(deadline)
+        maximum = float(maximum)
+        remaining = deadline - monotonic()
+        if (
+            not math.isfinite(deadline) or not math.isfinite(maximum)
+            or not 0 < remaining <= maximum
+        ):
+            raise ValueError("Invalid reservation timing bounds")
+    except (ValueError, OverflowError) as exc:
+        raise CoordinatorUnavailable("Expired or invalid reservation grant") from exc
+    return ComputeLease(identifier, workload, maximum, deadline)
 
 
 def _optional_string(data: dict[str, Any], key: str) -> str | None:
@@ -332,7 +359,25 @@ class CoordinatorClient:
 
     @contextmanager
     def reserve_compute(self, workload: str) -> Iterator[str]:
-        """Grant exclusive cooperative work; only normal exit asserts completion."""
+        """Preserve the original reservation-ID contract."""
+        with self._reserve_compute(workload, require_lease=False) as lease:
+            yield lease.request_id
+
+    @contextmanager
+    def reserve_compute_lease(self, workload: str) -> Iterator[ComputeLease]:
+        """Grant exclusive work with a server-issued monotonic deadline.
+
+        Stop and join all workers before the deadline and normal context exit.
+        A lease does not renew, cancel workers, or guarantee coordinator health.
+        """
+        with self._reserve_compute(workload, require_lease=True) as lease:
+            yield lease
+
+    @contextmanager
+    def _reserve_compute(
+        self, workload: str, *, require_lease: bool,
+    ) -> Iterator[ComputeLease]:
+        """Shared reservation negotiation, ownership and release implementation."""
         key = _path(self._config)
         owner = os.getpid()
         with _local_guard:
@@ -356,6 +401,7 @@ class CoordinatorClient:
                             or contract.get("protocol_version") != PROTOCOL_VERSION
                             or not isinstance(caps, list)
                             or _RESERVATION_CAPABILITY not in caps
+                            or (require_lease and _LEASE_CAPABILITY not in caps)
                         ):
                             raise InvalidRequest("Coordinator lacks compute reservation")
                         connection.sendall(_encode({
@@ -379,19 +425,14 @@ class CoordinatorClient:
                     identifier = grant.get("request_id")
                     if not isinstance(identifier, str) or not identifier:
                         raise CoordinatorUnavailable("Invalid reservation grant")
-                    deadline = grant.get("deadline_monotonic")
                     release_token = grant.get("release_token")
-                    if (
-                        not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
-                        or not math.isfinite(deadline)
-                        or deadline <= monotonic() or not isinstance(release_token, str)
-                        or not release_token
-                    ):
+                    if not isinstance(release_token, str) or not release_token:
                         raise CoordinatorUnavailable("Expired or invalid reservation grant")
+                    lease = _parse_compute_lease(grant, identifier, workload)
                     # Shutdown explicitly on exceptional exit, even if a fork inherited
                     # the socket. Never let a forked child shut down the parent grant.
                     try:
-                        yield identifier
+                        yield lease
                     except BaseException:
                         if os.getpid() == owner:
                             try:
