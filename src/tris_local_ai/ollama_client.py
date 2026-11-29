@@ -8,7 +8,8 @@ from urllib.request import Request, urlopen
 
 from .configuration import Configuration
 from .engine import InferenceRequest, InferenceResponse
-from .exceptions import HTTPError, ProtocolError, TransportError
+from .execution_deadline import execution_deadline, remaining_timeout
+from .exceptions import ExecutionTimedOut, HTTPError, InvalidRequest, ProtocolError, TransportError
 from .model_identity import (
     ModelIdentity,
     ModelIdentityRejected,
@@ -73,7 +74,7 @@ class OllamaClient:
         result = self._transport(
             self._config.ollama_url.rstrip("/") + path,
             payload,
-            self._config.request_timeout,
+            remaining_timeout(self._config.request_timeout),
         )
         if "error" in result:
             raise ProtocolError("Ollama returned an error")
@@ -132,7 +133,9 @@ class OllamaClient:
             ):
                 raise ValueError("Model identity mismatch")
             return ModelIdentity(installed, version)
-        except Exception as exc:  # noqa: BLE001 - no chat has been dispatched.
+        except ExecutionTimedOut:
+            raise
+        except Exception as exc:
             raise ModelIdentityRejected("Model identity rejected before dispatch") from exc
 
     def _after_identity(
@@ -146,7 +149,9 @@ class OllamaClient:
                 or self.version() != before.ollama_version
             ):
                 raise ValueError("Model identity changed or unavailable")
-        except Exception as exc:  # noqa: BLE001 - a dispatched result cannot be trusted.
+        except ExecutionTimedOut:
+            raise
+        except Exception as exc:
             raise ModelIdentityUnverified("Dispatched result has unverified identity") from exc
         return replace(response, model_digest=before.digest, ollama_version=before.ollama_version)
 
@@ -156,6 +161,8 @@ class OllamaClient:
     def _infer(
         self, request: InferenceRequest, keep_alive: int | None
     ) -> InferenceResponse:
+        if request.execution_timeout_seconds is not None and execution_deadline.get() is None:
+            raise InvalidRequest("Execution deadline requires the shared coordinator")
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": [

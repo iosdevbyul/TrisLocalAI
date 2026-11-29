@@ -106,6 +106,9 @@ class Configuration:
             raise ValueError("Invalid resource percentage")
         if not self.model.strip():
             raise ValueError("Model cannot be empty")
-        if self.request_timeout <= 0 or self.queue_timeout <= 0:
+        if (
+            not math.isfinite(self.request_timeout) or not math.isfinite(self.queue_timeout)
+            or self.request_timeout <= 0 or self.queue_timeout <= 0
+        ):
             raise ValueError("Timeouts must be positive")
         object.__setattr__(self, "state_dir", self.state_dir.expanduser().resolve())

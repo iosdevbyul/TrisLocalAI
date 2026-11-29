@@ -13,9 +13,9 @@ class ModelIdentityUnverified(LocalAIError):
     """Chat was dispatched but its model identity could not be verified."""
 
 
-def normalize_digest(value: str) -> str:
+def normalize_digest(value: object) -> str:
     if not isinstance(value, str):
-        raise ValueError("Model digest must be a string")
+        raise TypeError("Model digest must be a string")
     digest = value.removeprefix("sha256:").lower()
     if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
         raise ValueError("Expected a complete SHA-256 model digest")

@@ -7,13 +7,14 @@ from concurrent.futures import Future
 from dataclasses import asdict, replace
 from pathlib import Path
 from queue import Full, Queue
-from threading import Lock, Thread
+from threading import Lock, Thread, Timer
 from time import monotonic, sleep
 from typing import NamedTuple
 
 from .diagnostics import Diagnostics
 from .engine import AIEngine, InferenceRequest, InferenceResponse
-from .exceptions import InvalidRequest, LocalAIError
+from .exceptions import ExecutionTimedOut, InvalidRequest, LocalAIError
+from .execution_deadline import execution_deadline
 from .model_identity import ModelIdentityRejected, ModelIdentityUnverified
 from .reservation import Reservation
 from .resource_manager import AdmissionDecision
@@ -58,9 +59,13 @@ class RequestQueue:
         journal_max_bytes: int = 10 * 1024**2, journal_backups: int = 3,
         reservation_max_seconds: float = 3600.0,
         reservation_marker: Path | None = None,
+        max_execution_timeout_seconds: float = 300.0,
     ) -> None:
         if not math.isfinite(reservation_max_seconds) or reservation_max_seconds <= 0:
             raise ValueError("Invalid reservation duration")
+        if not math.isfinite(max_execution_timeout_seconds) or max_execution_timeout_seconds <= 0:
+            raise ValueError("Invalid execution timeout ceiling")
+        self._max_execution_timeout_seconds = max_execution_timeout_seconds
         self._reservation_max_seconds = reservation_max_seconds
         self._reservation_marker = reservation_marker
         self._reservation_clients: set[str] = set()
@@ -89,9 +94,14 @@ class RequestQueue:
                 raise CoordinatorUnavailable("Coordinator is not accepting inference")
             if client in self._reservation_clients:
                 raise InvalidRequest("Client already has a pending or active reservation")
+            limit = request.execution_timeout_seconds
+            if limit is not None and limit > self._max_execution_timeout_seconds:
+                raise InvalidRequest("Execution timeout exceeds coordinator ceiling")
             future: Future[InferenceResponse] = Future()
             submitted = monotonic()
-            request_id = self.diagnostics.submitted(client, request.model)
+            request_id = self.diagnostics.submitted(
+                client, request.model, execution_timeout_seconds=limit,
+            )
             try:
                 self._queue.put_nowait(
                     _Job(request, future, submitted + self._queue_timeout, request_id, submitted)
@@ -182,28 +192,77 @@ class RequestQueue:
                 if isinstance(job, _ReservationJob):
                     self._execute_reservation(job)
                     continue
-                started = monotonic()
-                try:
-                    response = self._engine.infer(job.request)
-                    if (
-                        (job.request.require_model_identity or job.request.expected_model_digest)
-                        and (
-                            not response.model_digest or not response.ollama_version
-                            or (job.request.expected_model_digest is not None
-                                and response.model_digest != job.request.expected_model_digest)
-                        )
-                    ):
-                        raise ModelIdentityUnverified("Missing or mismatched model identity")
-                except ModelIdentityRejected as exc:
-                    self.diagnostics.finished(job.request_id, "rejected", type(exc).__name__)
-                    job.future.set_exception(exc)
-                except Exception as exc:  # noqa: BLE001 - fail closed for any engine error.
+                self._execute_inference(job)
+            finally:
+                if isinstance(job, _ReservationJob) and not job.reservation.completed.done():
                     with self._guard:
-                        self._halted = True
-                    self.diagnostics.finished(job.request_id, "failed", type(exc).__name__)
-                    job.future.set_exception(exc)
+                        self._reservation_clients.discard(job.client)
+                self._queue.task_done()
+
+    def _execute_inference(self, job: _Job) -> None:
+        started = monotonic()
+        limit = job.request.execution_timeout_seconds
+        deadline = None if limit is None else started + limit
+        settlement = Lock()
+        expired = False
+        timer: Timer | None = None
+
+        def expire_locked() -> None:
+            nonlocal expired
+            if job.future.done():
+                return
+            expired = True
+            with self._guard:
+                self._halted = True
+            self.diagnostics.state(job.request_id, "execution_timeout_unknown")
+            job.future.set_exception(ExecutionTimedOut("Execution deadline elapsed; do not replay"))
+
+        def watchdog() -> None:
+            with settlement:
+                expire_locked()
+
+        token = execution_deadline.set(deadline)
+        try:
+            if deadline is not None:
+                timer = Timer(max(0.0, deadline - monotonic()), watchdog)
+                timer.start()
+            response: InferenceResponse | None = None
+            error: Exception | None = None
+            try:
+                response = self._engine.infer(job.request)
+                if (
+                    (job.request.require_model_identity or job.request.expected_model_digest)
+                    and (
+                        not response.model_digest or not response.ollama_version
+                        or (job.request.expected_model_digest is not None
+                            and response.model_digest != job.request.expected_model_digest)
+                    )
+                ):
+                    raise ModelIdentityUnverified("Missing or mismatched model identity")
+            except Exception as exc:  # noqa: BLE001 - fail closed for arbitrary engine failures.
+                error = exc
+            finished = monotonic()
+            with settlement:
+                if (
+                    (deadline is not None and finished >= deadline)
+                    or isinstance(error, ExecutionTimedOut)
+                ):
+                    expire_locked()
+                if expired:
+                    # The worker still owns the slot until the call returns. Never accept
+                    # a late result, even if Ollama eventually completed successfully.
+                    self.diagnostics.finished(job.request_id, "failed", "ExecutionTimedOut")
+                elif error is not None:
+                    rejected = isinstance(error, ModelIdentityRejected)
+                    if not rejected:
+                        with self._guard:
+                            self._halted = True
+                    self.diagnostics.finished(
+                        job.request_id, "rejected" if rejected else "failed", type(error).__name__,
+                    )
+                    job.future.set_exception(error)
                 else:
-                    finished = monotonic()
+                    assert response is not None
                     response = replace(
                         response, request_id=job.request_id,
                         queue_duration_ms=(started - job.submitted) * 1000,
@@ -216,11 +275,11 @@ class RequestQueue:
                         model_digest=response.model_digest, ollama_version=response.ollama_version,
                     )
                     job.future.set_result(response)
-            finally:
-                if isinstance(job, _ReservationJob) and not job.reservation.completed.done():
-                    with self._guard:
-                        self._reservation_clients.discard(job.client)
-                self._queue.task_done()
+        finally:
+            execution_deadline.reset(token)
+            if timer is not None:
+                timer.cancel()
+                timer.join()
 
     def _await_admission(self, job: _Job | _ReservationJob) -> bool:
         failures = 0

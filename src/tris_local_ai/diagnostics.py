@@ -31,6 +31,7 @@ class RequestRecord:
     workload: str | None = None
     model_digest: str | None = None
     ollama_version: str | None = None
+    execution_timeout_seconds: float | None = None
 
     def snapshot(self, now: float) -> dict[str, Any]:
         result = asdict(self)
@@ -61,12 +62,13 @@ class Diagnostics:
 
     def submitted(
         self, client: str, model: str, *, kind: str = "inference",
-        workload: str | None = None,
+        workload: str | None = None, execution_timeout_seconds: float | None = None,
     ) -> str:
         request_id = uuid4().hex
         with self._lock:
             self._live[request_id] = RequestRecord(
                 request_id, client, model, monotonic(), kind=kind, workload=workload,
+                execution_timeout_seconds=execution_timeout_seconds,
             )
         return request_id
 

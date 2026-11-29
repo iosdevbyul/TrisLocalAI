@@ -54,6 +54,7 @@ class InferenceRequest:
     think: bool | None = None
     expected_model_digest: str | None = None
     require_model_identity: bool = False
+    execution_timeout_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if not self.model.strip() or not self.messages:
@@ -62,12 +63,17 @@ class InferenceRequest:
             object.__setattr__(self, "options", _options(self.options))
         if self.think is not None and type(self.think) is not bool:
             raise InvalidRequest("Unsupported think value")
+        timeout = self.execution_timeout_seconds
+        if timeout is not None and (
+            type(timeout) not in (int, float) or not 0 < timeout <= 86400
+        ):
+            raise InvalidRequest("Invalid execution timeout")
         if type(self.require_model_identity) is not bool:
             raise InvalidRequest("Invalid model identity requirement")
         if self.expected_model_digest is not None:
             try:
                 digest = normalize_digest(self.expected_model_digest)
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 raise InvalidRequest("Invalid expected model digest") from exc
             object.__setattr__(self, "expected_model_digest", digest)
 

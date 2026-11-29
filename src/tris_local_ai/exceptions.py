@@ -9,6 +9,10 @@ class InvalidRequest(LocalAIError, ValueError):
     """Request rejected before inference dispatch."""
 
 
+class ExecutionTimedOut(LocalAIError):
+    """Execution deadline elapsed; work may still be active. Never replay."""
+
+
 class TransportError(LocalAIError):
     """Request failed; execution outcome may be unknown."""
 
