@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import os
+import select
 import signal
 import socket
 import socketserver
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import Any, Protocol, cast
 
 from .configuration import Configuration
@@ -171,12 +173,15 @@ class _Handler(socketserver.StreamRequestHandler):
             raise InvalidRequest("Invalid workload label")
         reservation = server.queue.reserve(client, workload)
         try:
-            try:
-                reservation.granted.result(timeout=server.config.queue_timeout)
-            except TimeoutError:
-                if reservation.granted.cancel():
-                    raise QueueExpired("Reservation queue deadline expired") from None
-                reservation.granted.result()
+            deadline = monotonic() + server.config.queue_timeout
+            while not reservation.granted.done():
+                remaining = deadline - monotonic()
+                if remaining <= 0 and reservation.granted.cancel():
+                    raise QueueExpired("Reservation queue deadline expired")
+                if select.select([self.request], [], [], 0.02)[0]:
+                    # A disconnected or prematurely speaking caller must not get a grant.
+                    raise CoordinatorUnavailable("Reservation connection closed or invalid")
+            reservation.granted.result()
             self.request.settimeout(reservation.max_seconds)
             self.wfile.write(_encode({
                 "ok": True, "request_id": reservation.request_id,
@@ -234,7 +239,7 @@ class _Handler(socketserver.StreamRequestHandler):
             future = server.queue.submit(request, client)
             submitted = True
             # Wait for admission, not for execution: an active inference is never retried.
-            from time import monotonic, sleep
+            from time import sleep
 
             deadline = monotonic() + server.config.queue_timeout
             while not future.running() and not future.done():

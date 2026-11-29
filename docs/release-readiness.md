@@ -76,3 +76,24 @@ confirmation that the external engine is idle.
 - Extended operation and actual resource limits reviewed; baseline 9-minute
   soak is not sufficient evidence for an unattended 24-hour deployment.
 - Explicit release approval, then version bump, CI, immutable tag and release.
+
+## External compute acceptance and recovery
+
+Before shutdown, upgrade or rollback, pause all callers and confirm both the
+live queue and external workloads (including descendants) are idle. The
+reservation marker is created before the grant is sent and removed only on
+explicit acknowledged completion. The server does not infer completion from
+PID disappearance, timeout or disconnect. A crash during an active external
+reservation requires independent operator verification of both Ollama and
+external compute before recovery:
+
+    tris-local-ai recover --confirm-ollama-idle --confirm-external-compute-idle
+
+Never run this command just because a timeout elapsed. Do not downgrade across
+an unresolved marker. The coordinator cannot stop or observe arbitrary
+external workers; recovery confirmation is a trusted operator assertion.
+
+The initial exclusive policy prevents overlap only for cooperating clients.
+Real target-host validation with bounded external work, concurrent inference,
+normal release, and isolated failure/recovery is required before enabling it
+in production. Existing inference-only clients remain supported.

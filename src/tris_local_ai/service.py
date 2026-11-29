@@ -56,7 +56,10 @@ def main() -> None:
             parser.error("Install the launch agent first")
         directory = private_state_dir(config.state_dir)
         with SharedProcessLock(directory):
-            if (directory / "unclean-shutdown").exists():
+            if (
+                (directory / "unclean-shutdown").exists()
+                or (directory / "external-compute-active").exists()
+            ):
                 parser.error("Explicit recovery required before start")
         subprocess.run(["launchctl", "bootstrap", domain, str(path)], check=True)
     elif args.command == "stop":

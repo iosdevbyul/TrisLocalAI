@@ -77,3 +77,36 @@ Numeric sampling options must be finite, nonnegative and within float32 range;
 top_p must be between 0 and 1. Operator ceilings constrain explicit token
 options only. Omitted options retain upstream defaults. Resource sampling
 does not reserve memory or guarantee model capacity.
+
+## External compute reservation
+
+Cooperating callers can acquire an exclusive slot from the same bounded FIFO as
+inference. The work stays entirely in the caller process:
+
+    client = CoordinatorClient(config, client="training-process")
+    with client.reserve_compute("ml-training") as reservation_id:
+        model.fit(X_train, y_train)
+        # Join all child workers before leaving this scope.
+
+The grant is connection-bound. Normal context exit asserts all external work
+(including descendants) has ended and waits for release acknowledgement.
+An exception leaving the body, disconnect, timeout or ambiguous completion
+halts the coordinator; no automatic release or retry. Handle a known training
+failure inside the body only after joining every worker, if safe to release.
+No inference or nested reservation in the same process while pending/active;
+use distinct labels for independent processes. No OS enforcement, process
+termination, memory allocation, GPU policy change, or training implementation.
+Uncooperative processes and retained idle Ollama model memory are not controlled.
+
+The operator-only `reservation_max_seconds` defaults to 3600. This is a
+maximum grant lifetime, not an external process kill deadline. The existing
+queue timeout and resource gate apply before granting. Keep work bounded and
+stop/join it before the deadline. On loss of the coordinator, stop external work
+and verify descendants have ended; a restarted coordinator is blocked by
+`external-compute-active` and the unclean marker until explicit recovery.
+Never use an older binary to bypass these markers. See release readiness.
+
+Protocol remains v2; clients negotiate the additive
+`external_compute_reservation` capability before submission. Old inference
+clients remain compatible. Diagnostics distinguish `kind=external_compute`
+and `workload` from inference records, without storing training data.
