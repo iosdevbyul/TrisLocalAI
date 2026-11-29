@@ -149,7 +149,7 @@ def _parse_compute_lease(
             not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
             or not isinstance(maximum, (int, float)) or isinstance(maximum, bool)
         ):
-            raise ValueError("Invalid reservation timing types")
+            raise TypeError("Invalid reservation timing types")
         deadline = float(deadline)
         maximum = float(maximum)
         remaining = deadline - monotonic()
@@ -158,7 +158,7 @@ def _parse_compute_lease(
             or not 0 < remaining <= maximum
         ):
             raise ValueError("Invalid reservation timing bounds")
-    except (ValueError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise CoordinatorUnavailable("Expired or invalid reservation grant") from exc
     return ComputeLease(identifier, workload, maximum, deadline)
 
