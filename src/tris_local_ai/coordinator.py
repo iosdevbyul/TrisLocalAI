@@ -382,7 +382,8 @@ class CoordinatorClient:
                     deadline = grant.get("deadline_monotonic")
                     release_token = grant.get("release_token")
                     if (
-                        type(deadline) not in (int, float) or not math.isfinite(deadline)
+                        not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
+                        or not math.isfinite(deadline)
                         or deadline <= monotonic() or not isinstance(release_token, str)
                         or not release_token
                     ):
