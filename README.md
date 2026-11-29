@@ -17,3 +17,5 @@ Uninstall removes the agent only; state and logs remain.
 
 See [installation](docs/installation.md), [real validation](docs/real-validation.md),
 and [recovery](docs/recovery-soak.md).
+
+See [release readiness](docs/release-readiness.md) for configuration, retention and upgrade checks.

@@ -24,6 +24,6 @@ memory leaks. Actual host execution is required.
 Terminal request metadata is appended to diagnostics.jsonl in the private state
 directory and fsynced. A journal error is visible in status/health but does not
 replay inference or replace its result. In-memory history still resets on restart.
-The journal is append-only, with no automatic rotation; operators must manage
-disk usage. In-flight records are not persisted or recovered. No prompt or response
+The journal rotates at a configurable size, retaining a bounded number of backups.
+Operators should archive required history before rotation. In-flight records are not persisted or recovered. No prompt or response
 content is written by diagnostics.

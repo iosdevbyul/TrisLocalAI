@@ -1,5 +1,7 @@
 """Configuration shared by independent client processes."""
+import math
 import os
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,7 +28,38 @@ class Configuration:
     resource_poll_seconds: float = 1.0
     macos_high_swap_min_available_bytes: int = 3 * 1024**3
 
+    journal_max_bytes: int = 10 * 1024**2
+    journal_backups: int = 3
+
+    @classmethod
+    def load(cls) -> "Configuration":
+        directory = _state_dir()
+        path = directory / "config.toml"
+        if not path.exists():
+            return cls(state_dir=directory)
+        with path.open("rb") as stream:
+            values = tomllib.load(stream)
+        defaults = cls(state_dir=directory)
+        allowed = {
+            "model", "request_timeout", "queue_timeout", "model_keep_alive_seconds",
+            "min_available_memory_bytes", "max_cpu_percent", "max_swap_percent",
+            "resource_poll_seconds", "macos_high_swap_min_available_bytes",
+            "journal_max_bytes", "journal_backups",
+        }
+        for key, value in values.items():
+            if key not in allowed:
+                raise ValueError(f"Unknown configuration key: {key}")
+            default = getattr(defaults, key)
+            valid = type(value) is type(default) or (
+                type(default) is float and type(value) is int
+            )
+            if not valid or (type(value) is float and not math.isfinite(value)):
+                raise ValueError(f"Invalid configuration value: {key}")
+        return cls(state_dir=directory, **values)
+
     def __post_init__(self) -> None:
+        if self.journal_max_bytes < 1024 or not 1 <= self.journal_backups <= 20:
+            raise ValueError("Invalid journal retention limits")
         if self.max_parallel_requests != 1:
             raise ValueError("Only serialized inference is supported initially")
         if self.model_keep_alive_seconds < 1:

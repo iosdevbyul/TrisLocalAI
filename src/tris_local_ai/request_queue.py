@@ -40,10 +40,13 @@ class RequestQueue:
         admission: Callable[[], bool | AdmissionDecision] | None = None,
         queue_timeout: float = 1800.0, poll_seconds: float = 1.0,
         journal: Path | None = None,
+        journal_max_bytes: int = 10 * 1024**2, journal_backups: int = 3,
     ) -> None:
         if max_pending < 1:
             raise ValueError("max_pending must be positive")
-        self.diagnostics = Diagnostics(journal=journal)
+        self.diagnostics = Diagnostics(
+            journal=journal, max_bytes=journal_max_bytes, backups=journal_backups
+        )
         self._engine = engine
         self._admission = admission
         self._queue_timeout = queue_timeout
