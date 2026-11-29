@@ -1,14 +1,24 @@
 # Resource admission
 
-The default coordinator samples host available memory, CPU utilization and swap utilization
-with psutil before starting each inference. Initial thresholds are 1 GiB available memory,
-90 percent CPU and 90 percent swap utilization. These are configurable starting points,
-not calibrated safety guarantees. A blocked request remains at the FIFO head until
-resources recover or its queue deadline expires. Sampling failures represented by OSError
-use bounded exponential backoff before dispatch. No inference is retried after dispatch,
-including timeouts, HTTP errors and unknown outcomes.
+Before dispatch, sample available memory, CPU and swap with psutil. Defaults:
+1 GiB minimum available memory, 90% maximum CPU and 90% swap. On macOS only,
+swap above 90% is a warning rather than a block when available memory is at
+least 3 GiB (and meets the configured minimum). Below that headroom high swap
+still blocks. CPU and minimum memory gates remain mandatory on every platform.
+Other platforms retain the strict swap gate.
 
-The gate samples rather than reserves system resources. It cannot cap independent
-processes or guarantee against memory pressure after dispatch. Swap utilization alone
-is not a measure of active swapping. Target-host tuning and actual Ollama validation
-are required. No forced model unload or process termination is introduced.
+This macOS exception is a provisional heuristic, not a measurement of memory
+pressure or active page-outs. Dynamic swap capacity can make occupancy high even
+with several GiB available. The 3 GiB threshold is an engineering starting point
+motivated by the target-host observations, not a calibrated model requirement.
+
+Status and terminal journal records include admission_reasons (latest poll),
+admission_warnings, admission_block_counts (number of blocked polls per reason,
+not duration) and admission_last_resources. A cleared reason does not erase
+its historical count. Existing wait_seconds includes FIFO and resource delays.
+
+Blocked FIFO head waits until conditions recover or its deadline expires.
+Resource probe OSError uses bounded backoff. No inference is retried after
+dispatch. The gate samples rather than reserves memory, cannot guarantee
+future resource availability, and never unloads models or kills processes.
+Actual target-host revalidation is required before production use.

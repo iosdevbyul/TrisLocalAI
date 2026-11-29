@@ -2,7 +2,7 @@
 import json
 import os
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Lock
 from time import monotonic, time
@@ -22,6 +22,10 @@ class RequestRecord:
     error: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    admission_reasons: tuple[str, ...] = ()
+    admission_warnings: tuple[str, ...] = ()
+    admission_block_counts: dict[str, int] = field(default_factory=dict)
+    admission_last_resources: dict[str, Any] | None = None
 
     def snapshot(self, now: float) -> dict[str, Any]:
         result = asdict(self)
@@ -55,6 +59,19 @@ class Diagnostics:
             record.state = state
             if state == "running":
                 record.started = monotonic()
+
+    def admission(
+        self, request_id: str, reasons: tuple[str, ...],
+        warnings: tuple[str, ...] = (), resources: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            record = self._live[request_id]
+            record.admission_reasons = reasons
+            record.admission_warnings = warnings
+            record.admission_last_resources = resources
+            for reason in reasons:
+                counts = record.admission_block_counts
+                counts[reason] = counts.get(reason, 0) + 1
 
     def finished(
         self, request_id: str, state: str, error: str | None = None,
