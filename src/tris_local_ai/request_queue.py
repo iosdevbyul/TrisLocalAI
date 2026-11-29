@@ -17,8 +17,9 @@ from .exceptions import ExecutionTimedOut, InvalidRequest, LocalAIError
 from .execution_deadline import execution_deadline
 from .model_identity import ModelIdentityRejected, ModelIdentityUnverified
 from .reservation import Reservation
-from .resource_manager import AdmissionDecision
+from .resource_manager import AdmissionDecision, ResourceSnapshot
 from .retry_policy import RetryPolicy
+from .telemetry import ResourceTelemetry
 
 
 class QueueFull(LocalAIError):
@@ -60,11 +61,15 @@ class RequestQueue:
         reservation_max_seconds: float = 3600.0,
         reservation_marker: Path | None = None,
         max_execution_timeout_seconds: float = 300.0,
+        telemetry_sample: Callable[[], ResourceSnapshot] | None = None,
+        telemetry_interval_seconds: float = 2.0,
     ) -> None:
         if not math.isfinite(reservation_max_seconds) or reservation_max_seconds <= 0:
             raise ValueError("Invalid reservation duration")
         if not math.isfinite(max_execution_timeout_seconds) or max_execution_timeout_seconds <= 0:
             raise ValueError("Invalid execution timeout ceiling")
+        self._telemetry_sample = telemetry_sample
+        self._telemetry_interval = telemetry_interval_seconds
         self._max_execution_timeout_seconds = max_execution_timeout_seconds
         self._reservation_max_seconds = reservation_max_seconds
         self._reservation_marker = reservation_marker
@@ -134,9 +139,27 @@ class RequestQueue:
             self._reservation_clients.add(client)
             return reservation
 
+    def _start_telemetry(self, request_id: str) -> ResourceTelemetry | None:
+        if self._telemetry_sample is None or self._telemetry_interval <= 0:
+            return None
+        monitor = ResourceTelemetry(
+            self._telemetry_sample, self._telemetry_interval,
+            lambda summary: self.diagnostics.telemetry(request_id, summary),
+        )
+        try:
+            monitor.start()
+        except RuntimeError:
+            self.diagnostics.telemetry(request_id, {
+                "scope": "host", "process_attribution": "unavailable",
+                "sample_count": 0, "sample_errors": 1, "closed": False,
+            })
+            return None
+        return monitor
+
     def _execute_reservation(self, job: _ReservationJob) -> None:
         reservation = job.reservation
         marker = self._reservation_marker
+        monitor = self._start_telemetry(job.request_id)
         try:
             if marker is not None:
                 fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -153,6 +176,8 @@ class RequestQueue:
         except Exception as exc:  # noqa: BLE001 - no new work on unknown completion.
             with self._guard:
                 self._halted = True
+            if monitor is not None:
+                monitor.stop()
             self.diagnostics.finished(job.request_id, "failed", type(exc).__name__)
             error = CoordinatorUnavailable("External compute outcome unknown")
             if not reservation.granted.done():
@@ -161,6 +186,8 @@ class RequestQueue:
                 self._reservation_clients.discard(job.client)
             reservation.completed.set_exception(error)
         else:
+            if monitor is not None:
+                monitor.stop()
             self.diagnostics.finished(job.request_id, "completed")
             with self._guard:
                 self._reservation_clients.discard(job.client)
@@ -221,6 +248,7 @@ class RequestQueue:
             with settlement:
                 expire_locked()
 
+        monitor = self._start_telemetry(job.request_id)
         token = execution_deadline.set(deadline)
         try:
             if deadline is not None:
@@ -248,6 +276,10 @@ class RequestQueue:
                     or isinstance(error, ExecutionTimedOut)
                 ):
                     expire_locked()
+                if timer is not None:
+                    timer.cancel()
+                if monitor is not None:
+                    monitor.stop()
                 if expired:
                     # The worker still owns the slot until the call returns. Never accept
                     # a late result, even if Ollama eventually completed successfully.
@@ -268,13 +300,14 @@ class RequestQueue:
                         queue_duration_ms=(started - job.submitted) * 1000,
                         inference_duration_ms=(finished - started) * 1000,
                     )
-                    self.diagnostics.finished(
+                    summary = self.diagnostics.finished(
                         job.request_id, "completed", prompt_tokens=response.prompt_tokens,
                         completion_tokens=response.completion_tokens,
                         done_reason=response.done_reason,
                         model_digest=response.model_digest, ollama_version=response.ollama_version,
+                        provider_timings_ns=response.provider_timings_ns,
                     )
-                    job.future.set_result(response)
+                    job.future.set_result(replace(response, resource_telemetry=summary))
         finally:
             execution_deadline.reset(token)
             if timer is not None:

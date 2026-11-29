@@ -90,6 +90,8 @@ class InferenceResponse:
     inference_duration_ms: float | None = None
     model_digest: str | None = None
     ollama_version: str | None = None
+    provider_timings_ns: dict[str, int] | None = None
+    resource_telemetry: dict[str, Any] | None = None
 
 
 class AIEngine(Protocol):

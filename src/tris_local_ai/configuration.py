@@ -39,6 +39,7 @@ class Configuration:
     ollama_num_thread: int | None = None
     ollama_num_gpu: int | None = None
     expected_model_digest: str | None = None
+    telemetry_interval_seconds: float = 2.0
 
     @property
     def execution_policy(self) -> ExecutionPolicy:
@@ -60,6 +61,7 @@ class Configuration:
             "journal_max_bytes", "journal_backups",
             "max_context_tokens", "max_prediction_tokens", "reservation_max_seconds",
             "ollama_num_thread", "ollama_num_gpu", "expected_model_digest",
+            "telemetry_interval_seconds",
         }
         for key, value in values.items():
             if key not in allowed:
@@ -78,6 +80,12 @@ class Configuration:
 
     def __post_init__(self) -> None:
         ExecutionPolicy(self.ollama_num_thread, self.ollama_num_gpu)
+        if (
+            type(self.telemetry_interval_seconds) not in (int, float)
+            or not 0 <= self.telemetry_interval_seconds <= 3600
+            or 0 < self.telemetry_interval_seconds < 0.5
+        ):
+            raise ValueError("Invalid telemetry interval")
         if self.expected_model_digest is not None:
             object.__setattr__(self, "expected_model_digest",
                                normalize_digest(self.expected_model_digest))

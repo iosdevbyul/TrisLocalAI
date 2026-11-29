@@ -39,7 +39,7 @@ class Transport:
         endpoint = url.rsplit("/", 1)[-1]
         self.calls.append(endpoint)
         if endpoint == "tags":
-            digest = OTHER if self.changed_after and self.chats else self.installed
+            digest: str | None = OTHER if self.changed_after and self.chats else self.installed
             return {"models": [{"name": MODEL, "digest": digest}]}
         if endpoint == "ps":
             digest = None if self.missing_after and self.chats else self.resident

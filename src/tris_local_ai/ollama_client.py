@@ -206,6 +206,15 @@ class OllamaClient:
         return self._response(result, _string(result, "response"))
 
     @staticmethod
+    def _timings(result: dict[str, Any]) -> dict[str, int] | None:
+        timings: dict[str, int] = {}
+        for key in ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration"):
+            value = result.get(key)
+            if type(value) is int and 0 <= value <= 2**63 - 1:
+                timings[key] = value
+        return timings or None
+
+    @staticmethod
     def _response(result: dict[str, Any], content: str) -> InferenceResponse:
         if result.get("done") is not True:
             raise ProtocolError("Incomplete inference response")
@@ -218,4 +227,5 @@ class OllamaClient:
             prompt_tokens=_tokens(result, "prompt_eval_count"),
             completion_tokens=_tokens(result, "eval_count"),
             done_reason=done_reason,
+            provider_timings_ns=OllamaClient._timings(result),
         )
