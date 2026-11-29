@@ -119,6 +119,9 @@ def test_stalled_sampler_does_not_accumulate_or_block_work() -> None:
         response = queue.submit(request()).result(3)
         assert entered.is_set()
         assert response.content == "ok"
+        assert response.resource_telemetry is not None
+        assert response.resource_telemetry["sample_count"] == 0
+        assert not response.resource_telemetry["closed"]
         next_response = queue.submit(request()).result(3)
         assert next_response.resource_telemetry is not None
         assert next_response.resource_telemetry["sample_errors"] == 1

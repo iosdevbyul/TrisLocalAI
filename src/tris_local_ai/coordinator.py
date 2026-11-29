@@ -14,6 +14,7 @@ from pathlib import Path
 from threading import Lock
 from time import monotonic
 from typing import Any, Protocol, cast
+from uuid import uuid4
 
 from .configuration import Configuration
 from .engine import (
@@ -197,16 +198,21 @@ class _Handler(socketserver.StreamRequestHandler):
                     # A disconnected or prematurely speaking caller must not get a grant.
                     raise CoordinatorUnavailable("Reservation connection closed or invalid")
             reservation.granted.result()
-            self.request.settimeout(reservation.max_seconds)
+            if reservation.remaining_seconds() <= 0:
+                raise CoordinatorUnavailable("Reservation expired before delivery")
+            release_token = uuid4().hex
+            self.request.settimeout(reservation.remaining_seconds())
             self.wfile.write(_encode({
                 "ok": True, "request_id": reservation.request_id,
                 "max_seconds": reservation.max_seconds,
+                "deadline_monotonic": reservation.deadline,
+                "release_token": release_token,
             }))
             try:
                 release = _read(self.rfile)
             except (OSError, TypeError, ValueError) as exc:
                 raise CoordinatorUnavailable("External compute outcome unknown") from exc
-            if release != {"operation": "release_compute"}:
+            if release != {"operation": "release_compute", "release_token": release_token}:
                 raise CoordinatorUnavailable("External compute outcome unknown")
             reservation.finish(released=True)
             reservation.completed.result()
@@ -373,13 +379,32 @@ class CoordinatorClient:
                     identifier = grant.get("request_id")
                     if not isinstance(identifier, str) or not identifier:
                         raise CoordinatorUnavailable("Invalid reservation grant")
-                    # Body exceptions propagate unchanged; disconnect is fail-closed.
-                    yield identifier
+                    deadline = grant.get("deadline_monotonic")
+                    release_token = grant.get("release_token")
+                    if (
+                        type(deadline) not in (int, float) or not math.isfinite(deadline)
+                        or deadline <= monotonic() or not isinstance(release_token, str)
+                        or not release_token
+                    ):
+                        raise CoordinatorUnavailable("Expired or invalid reservation grant")
+                    # Shutdown explicitly on exceptional exit, even if a fork inherited
+                    # the socket. Never let a forked child shut down the parent grant.
+                    try:
+                        yield identifier
+                    except BaseException:
+                        if os.getpid() == owner:
+                            try:
+                                connection.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                        raise
                     if os.getpid() != owner:
                         raise CoordinatorUnavailable("Forked process cannot release reservation")
                     try:
                         connection.settimeout(10)
-                        connection.sendall(_encode({"operation": "release_compute"}))
+                        connection.sendall(_encode({
+                            "operation": "release_compute", "release_token": release_token,
+                        }))
                         if _read(stream) != {"ok": True, "released": True}:
                             raise CoordinatorUnavailable("Reservation release not confirmed")
                     except (OSError, TypeError, ValueError) as exc:

@@ -148,6 +148,7 @@ class RequestQueue:
             lambda summary: self.diagnostics.telemetry(request_id, summary),
             self._telemetry_gate,
         )
+        self.diagnostics.telemetry(request_id, monitor.initial_summary())
         try:
             monitor.start()
         except RuntimeError:

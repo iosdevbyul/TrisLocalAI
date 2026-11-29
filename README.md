@@ -236,3 +236,5 @@ timing fields are omitted. These timings do not represent resource usage.
 The additive v2 resource_telemetry capability describes support, not a
 guarantee that every request has a complete sample. Legacy clients and
 disabled telemetry retain optional metadata semantics.
+
+Reservation grants include a server monotonic deadline and a unique release token. The client rejects an already-expired grant before entering the workload body. Release requires the token on the original connection; exceptional parent exit shuts down the socket even if inherited by a fork. This is cooperative coordination, not an OS-level lease revocation: a paused or uncooperative process can continue until stopped by its owner, and uncertainty must remain halted.

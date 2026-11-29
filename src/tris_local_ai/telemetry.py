@@ -27,6 +27,9 @@ class ResourceTelemetry:
         }
         self._thread = Thread(target=self._run, name="tris-local-ai-telemetry", daemon=True)
 
+    def initial_summary(self) -> dict[str, Any]:
+        return dict(self._data)
+
     def _observe(self) -> None:
         try:
             sample = self._sample()

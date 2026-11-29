@@ -1,3 +1,4 @@
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from tris_local_ai import (
     InvalidRequest,
     Message,
 )
-from tris_local_ai.coordinator import CoordinatorClient, _Server
+from tris_local_ai.coordinator import CoordinatorClient, _encode, _read, _Server
 from tris_local_ai.recovery import recover
 from tris_local_ai.request_queue import CoordinatorUnavailable, QueueExpired, RequestQueue
 
@@ -196,3 +197,61 @@ def test_recovery_requires_external_confirmation(tmp_path: Path) -> None:
     assert recover(config, confirmed_idle=True, confirmed_external_idle=True)
     assert not marker.exists()
     assert not (path / "unclean-shutdown").exists()
+
+
+def test_release_requires_grant_token() -> None:
+    with running() as (config, queue, engine), socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(3)
+        connection.connect(str(config.state_dir / "coordinator.sock"))
+        with connection.makefile("rb") as stream:
+            connection.sendall(_encode({"operation": "negotiate"}))
+            assert _read(stream)["ok"]
+            connection.sendall(_encode({
+                "operation": "reserve_compute", "protocol_version": 2,
+                "client": "raw", "workload": "training",
+            }))
+            grant = _read(stream)
+            assert grant["ok"]
+            assert grant["deadline_monotonic"] > monotonic()
+            connection.sendall(_encode({
+                "operation": "release_compute", "release_token": "wrong",
+            }))
+            assert not _read(stream)["ok"]
+        wait_halted(queue)
+        assert engine.calls == []
+        assert (config.state_dir / "external-compute-active").exists()
+
+
+def test_expired_grant_never_enters_client_body() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        config = Configuration(state_dir=Path(directory))
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(config.state_dir / "coordinator.sock"))
+            listener.listen()
+
+            def expired_server() -> None:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(3)
+                    _read(stream)
+                    conn.sendall(_encode({
+                        "ok": True, "protocol_version": 2,
+                        "capabilities": ["external_compute_reservation"],
+                    }))
+                    _read(stream)
+                    conn.sendall(_encode({
+                        "ok": True, "request_id": "expired",
+                        "deadline_monotonic": monotonic() - 1,
+                        "release_token": "token",
+                    }))
+
+            worker = threading.Thread(target=expired_server)
+            worker.start()
+            try:
+                with (
+                    pytest.raises(CoordinatorUnavailable, match="Expired or invalid"),
+                    CoordinatorClient(config).reserve_compute("training"),
+                ):
+                    pytest.fail("Expired grant entered body")
+            finally:
+                worker.join(5)

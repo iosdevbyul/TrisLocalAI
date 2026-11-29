@@ -20,6 +20,14 @@ class Reservation:
             self._deadline = monotonic() + self.max_seconds
         self.granted.set_result(None)
 
+    @property
+    def deadline(self) -> float:
+        with self._lock:
+            return self._deadline
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.deadline - monotonic())
+
     def finish(self, *, released: bool) -> None:
         # Disconnect, timeout and explicit release race; first outcome wins.
         with self._lock:
