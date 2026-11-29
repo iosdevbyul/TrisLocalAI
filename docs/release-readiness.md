@@ -124,3 +124,16 @@ Verify provider timing units and missing-field handling. On a target host
 with high swap, inspect telemetry during bounded workloads before increasing
 concurrency or resource ceilings. Samples are not peak guarantees and cannot
 prove per-process attribution or safe 24/7 operation.
+
+
+## Compute lease acceptance
+
+Use reserve_compute_lease for a bounded workload on the target host. Verify
+the capability, lease request ID, server-issued max_seconds and monotonic
+deadline; observe the remaining budget decrease. Confirm the same FIFO and
+explicit release behavior and that the legacy ID-only API still works.
+Use isolated fake-engine tests for invalid or missing timing metadata,
+unsupported capability and expired grants; never deliberately expire a
+production workload. An application still must budget its own shutdown
+margin and join all worker descendants before release. Successful lease
+timing checks do not prove the workload can always be stopped in time.

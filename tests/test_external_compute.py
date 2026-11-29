@@ -5,20 +5,29 @@ import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import FrozenInstanceError
 from itertools import pairwise
 from pathlib import Path
 from time import monotonic, sleep
+from typing import Any
 
 import pytest
 
 from tris_local_ai import (
+    ComputeLease,
     Configuration,
     InferenceRequest,
     InferenceResponse,
     InvalidRequest,
     Message,
 )
-from tris_local_ai.coordinator import CoordinatorClient, _encode, _read, _Server
+from tris_local_ai.coordinator import (
+    CoordinatorClient,
+    _encode,
+    _parse_compute_lease,
+    _read,
+    _Server,
+)
 from tris_local_ai.recovery import recover
 from tris_local_ai.request_queue import CoordinatorUnavailable, QueueExpired, RequestQueue
 
@@ -255,3 +264,172 @@ def test_expired_grant_never_enters_client_body() -> None:
                     pytest.fail("Expired grant entered body")
             finally:
                 worker.join(5)
+
+
+def test_compute_lease_monotonic_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    lease = ComputeLease("id", "training", 20.0, 120.0)
+    monkeypatch.setattr("tris_local_ai.reservation.monotonic", lambda: 100.0)
+    assert lease.remaining_seconds() == 20.0
+    assert not lease.expired
+    monkeypatch.setattr("tris_local_ai.reservation.monotonic", lambda: 119.5)
+    assert lease.remaining_seconds() == 0.5
+    monkeypatch.setattr("tris_local_ai.reservation.monotonic", lambda: 120.0)
+    assert lease.expired
+    monkeypatch.setattr("tris_local_ai.reservation.monotonic", lambda: 121.0)
+    assert lease.remaining_seconds() == 0.0
+    with pytest.raises(FrozenInstanceError):
+        lease.deadline_monotonic = 140.0  # type: ignore[misc]
+
+
+def test_lease_and_legacy_share_reservation_contract() -> None:
+    with running(max_seconds=15.0) as (config, queue, engine):
+        client = CoordinatorClient(config, "training")
+        assert "compute_reservation_lease" in client.status()["capabilities"]
+        marker = config.state_dir / "external-compute-active"
+        before = monotonic()
+        with client.reserve_compute_lease("ml-training") as lease:
+            assert isinstance(lease, ComputeLease)
+            assert lease.workload == "ml-training"
+            assert lease.max_seconds == 15.0
+            assert before + 15.0 <= lease.deadline_monotonic <= monotonic() + 15.0
+            assert 0 < lease.remaining_seconds() <= 15.0
+            assert not lease.expired
+            assert marker.exists()
+            assert client.status()["live"][0]["request_id"] == lease.request_id
+            with pytest.raises(InvalidRequest), client.reserve_compute("nested"):
+                pass
+            with pytest.raises(InvalidRequest), client.reserve_compute_lease("nested"):
+                pass
+            after = queue.submit(request(), "other-process")
+            assert not after.done()
+            assert engine.calls == []
+        assert not marker.exists()
+        assert after.result(3).content == "ok"
+        with client.reserve_compute("legacy") as identifier:
+            assert type(identifier) is str
+            assert identifier != lease.request_id
+            assert marker.exists()
+        assert not marker.exists()
+        assert not queue.halted
+
+
+def test_lease_expiry_keeps_marker_and_blocks_work() -> None:
+    with running(max_seconds=1.0) as (config, queue, engine):
+        client = CoordinatorClient(config, "training")
+        with pytest.raises(CoordinatorUnavailable), client.reserve_compute_lease("training") as lease:
+            wait_halted(queue)
+            assert lease.expired
+            assert lease.remaining_seconds() == 0.0
+        assert (config.state_dir / "external-compute-active").exists()
+        assert engine.calls == []
+        with pytest.raises(CoordinatorUnavailable):
+            queue.submit(request())
+
+
+@pytest.mark.parametrize(("deadline", "maximum"), [
+    (None, 20), (120, None), (True, 20), (120, True),
+    ("120", 20), (120, "20"), (float("nan"), 20),
+    (120, float("inf")), (float("inf"), 20),
+    (120, float("nan")), (10**1000, 20), (120, 10**1000),
+    (100, 20), (99, 20), (120, 0), (120, -1), (121, 20),
+])
+def test_invalid_lease_timing_rejected(
+    monkeypatch: pytest.MonkeyPatch, deadline: Any, maximum: Any,
+) -> None:
+    monkeypatch.setattr("tris_local_ai.coordinator.monotonic", lambda: 100.0)
+    with pytest.raises(CoordinatorUnavailable, match="Expired or invalid"):
+        _parse_compute_lease(
+            {"deadline_monotonic": deadline, "max_seconds": maximum}, "id", "training",
+        )
+
+
+@pytest.mark.parametrize("new_api", [False, True])
+def test_legacy_coordinator_capability_compatibility(new_api: bool) -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        config = Configuration(state_dir=Path(directory))
+        received: list[dict[str, Any]] = []
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(config.state_dir / "coordinator.sock"))
+            listener.listen()
+
+            def legacy_server() -> None:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(3)
+                    received.append(_read(stream))
+                    conn.sendall(_encode({
+                        "ok": True, "protocol_version": 2,
+                        "capabilities": ["external_compute_reservation"],
+                    }))
+                    if new_api:
+                        assert stream.read(1) == b""
+                        return
+                    received.append(_read(stream))
+                    conn.sendall(_encode({
+                        "ok": True, "request_id": "legacy-id", "max_seconds": 10,
+                        "deadline_monotonic": monotonic() + 10,
+                        "release_token": "legacy-token",
+                    }))
+                    received.append(_read(stream))
+                    conn.sendall(_encode({"ok": True, "released": True}))
+
+            worker = threading.Thread(target=legacy_server)
+            worker.start()
+            client = CoordinatorClient(config)
+            try:
+                if new_api:
+                    with pytest.raises(InvalidRequest), client.reserve_compute_lease("training"):
+                        pytest.fail("Unsupported lease capability entered body")
+                else:
+                    with client.reserve_compute("training") as identifier:
+                        assert identifier == "legacy-id"
+            finally:
+                worker.join(5)
+            assert not worker.is_alive()
+            assert received[0] == {"operation": "negotiate"}
+            if new_api:
+                assert len(received) == 1
+            else:
+                assert received[1]["operation"] == "reserve_compute"
+                assert received[2] == {
+                    "operation": "release_compute", "release_token": "legacy-token",
+                }
+
+
+def test_malformed_lease_grant_never_enters_body() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        config = Configuration(state_dir=Path(directory))
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(config.state_dir / "coordinator.sock"))
+            listener.listen()
+
+            def invalid_server() -> None:
+                conn, _ = listener.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(3)
+                    _read(stream)
+                    conn.sendall(_encode({
+                        "ok": True, "protocol_version": 2,
+                        "capabilities": [
+                            "external_compute_reservation", "compute_reservation_lease",
+                        ],
+                    }))
+                    _read(stream)
+                    conn.sendall(_encode({
+                        "ok": True, "request_id": "malformed",
+                        "deadline_monotonic": monotonic() + 10,
+                        "release_token": "token",
+                    }))
+                    assert stream.read(1) == b""
+
+            worker = threading.Thread(target=invalid_server)
+            worker.start()
+            try:
+                with (
+                    pytest.raises(CoordinatorUnavailable, match="Expired or invalid"),
+                    CoordinatorClient(config).reserve_compute_lease("training"),
+                ):
+                    pytest.fail("Malformed grant entered body")
+            finally:
+                worker.join(5)
+            assert not worker.is_alive()
