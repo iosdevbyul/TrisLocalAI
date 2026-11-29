@@ -278,7 +278,7 @@ def test_compute_lease_monotonic_budget(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr("tris_local_ai.reservation.monotonic", lambda: 121.0)
     assert lease.remaining_seconds() == 0.0
     with pytest.raises(FrozenInstanceError):
-        lease.deadline_monotonic = 140.0  # type: ignore[misc]
+        lease.deadline_monotonic = 140.0
 
 
 def test_lease_and_legacy_share_reservation_contract() -> None:
