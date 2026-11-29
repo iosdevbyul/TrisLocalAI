@@ -5,6 +5,10 @@ class LocalAIError(Exception):
     """Base inference error."""
 
 
+class InvalidRequest(LocalAIError, ValueError):
+    """Request rejected before inference dispatch."""
+
+
 class TransportError(LocalAIError):
     """Request failed; execution outcome may be unknown."""
 
