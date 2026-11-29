@@ -33,3 +33,14 @@ No defaults are imposed until the existing workload configuration is known.
 Clients assert expected settings through the negotiated execution_policy
 capability; a mismatch is rejected before queueing. These options are not an
 OS-level CPU/GPU limit and do not establish actual runner resource use.
+
+### Observation versus admission
+
+Telemetry is observational and separate from ResourceManager.assess. Each
+admitted work slot can collect bounded host-wide samples and their extrema.
+Sampling errors never grant work, revoke a reservation, or establish that
+uncertain work has stopped. Host CPU, memory and swap include unrelated
+processes; they must not be attributed to training or inference alone.
+No per-process CPU/GPU/RSS claim is made. Provider durations are optional
+Ollama measurements in nanoseconds; queue/execution durations remain
+coordinator measurements.

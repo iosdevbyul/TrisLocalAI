@@ -114,3 +114,13 @@ queued inference/external reservation rejection. Do not deliberately time out
 a live production inference merely to verify this path. On the target host,
 verify a successful bounded request and its diagnostic limit. Timeout does
 not prove Ollama stopped. Recover only after independently verifying idle work.
+
+## Resource telemetry acceptance
+
+For a successful real inference and an external compute reservation, inspect
+resource_telemetry in status history and the journal; match the request ID.
+Check scope=host, sample counts/errors, observed extrema, and closed status.
+Verify provider timing units and missing-field handling. On a target host
+with high swap, inspect telemetry during bounded workloads before increasing
+concurrency or resource ceilings. Samples are not peak guarantees and cannot
+prove per-process attribution or safe 24/7 operation.

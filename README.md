@@ -201,3 +201,38 @@ separate from inference execution. Omitted execution limits preserve the
 existing global transport-timeout behavior (not a wall-clock guarantee).
 Direct OllamaClient calls do not accept an explicit execution deadline; use
 CoordinatorClient. Keep client and service configuration consistent.
+
+## Resource telemetry
+
+The operator setting telemetry_interval_seconds defaults to 2.0 seconds;
+0 disables host sampling. Values from 0.5 to 3600 seconds are accepted.
+The production coordinator observes each admitted inference and external
+compute reservation, including an initial and final sample attempt and
+periodic samples. Live status and the terminal journal record contain
+resource_telemetry; successful inference responses return the same summary.
+
+    response = client.infer(request)
+    print(response.resource_telemetry)
+    print(response.provider_timings_ns)
+
+External callers can correlate a reservation ID with status history or the
+rotating metadata-only journal. Summaries include sample count/errors,
+first/last observed resource samples, observed minimum available memory,
+maximum host CPU and swap percentages, and whether sampling closed normally.
+The samples are asynchronous observations near work boundaries, not exact
+before/after measurements. A short request may end before the first sample.
+Extrema are sampled values, not guaranteed physical peaks. The summary is
+constant-size; no unbounded time series is retained. A stuck probe cannot
+hold the compute slot indefinitely or create unlimited sampler threads.
+Incomplete observations are not fabricated; they do not alter admission
+decisions or clear a halted coordinator.
+
+All resource samples are explicitly host-scoped. Per-process attribution
+(including external child processes and Ollama runner processes) is
+unavailable; the coordinator cannot infer it from host measurements.
+Provider timings are the raw optional Ollama total_duration, load_duration,
+prompt_eval_duration and eval_duration in nanoseconds. Missing or invalid
+timing fields are omitted. These timings do not represent resource usage.
+The additive v2 resource_telemetry capability describes support, not a
+guarantee that every request has a complete sample. Legacy clients and
+disabled telemetry retain optional metadata semantics.
