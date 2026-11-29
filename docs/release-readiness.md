@@ -106,3 +106,11 @@ metadata. Try a different valid digest and confirm zero chat dispatches and
 a healthy coordinator. Never change or pull a model during active production
 work to simulate post-dispatch mismatch; use the fake transport tests.
 A pinned operator configuration requires a coordinated restart.
+
+## Execution deadline acceptance
+
+Use fake-engine tests for active timeout, a late successful engine return, and
+queued inference/external reservation rejection. Do not deliberately time out
+a live production inference merely to verify this path. On the target host,
+verify a successful bounded request and its diagnostic limit. Timeout does
+not prove Ollama stopped. Recover only after independently verifying idle work.

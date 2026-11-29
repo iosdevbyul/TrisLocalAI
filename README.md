@@ -171,3 +171,33 @@ Operators must prevent external model mutations, Ollama upgrades and direct
 inference during research. Matching digests do not guarantee deterministic
 generation. The optional pin also rejects direct generate calls rather than
 bypassing verification.
+
+## Per-request execution deadline
+
+    request = InferenceRequest(
+        config.model, messages, execution_timeout_seconds=90,
+    )
+    response = client.infer(request, require_response_metadata=True)
+
+The optional execution_timeout_seconds is a positive finite duration, at most
+86400 seconds and no greater than the operator's request_timeout. The additive
+v2 execution_timeout capability is negotiated before submission. The deadline
+starts at execution, after FIFO/resource admission, and includes model identity
+checks and chat. The adapter caps individual transport waits to the remaining
+budget. The queue watchdog enforces a monotonic wall-clock response deadline;
+an admitted request cannot be cancelled by the caller.
+
+On expiry the caller receives ExecutionTimedOut, the coordinator halts and the
+running worker retains the slot until the engine call returns. Any late result
+is discarded. While the call has not returned, diagnostics show
+execution_timeout_unknown; after return the terminal record is failed with
+ExecutionTimedOut. Neither the transport timeout nor the watchdog proves the
+Ollama backend stopped. Pending and new compute work cannot run. Explicit
+recovery still requires independent confirmation of idle work. Never replay an
+uncertain inference or fall back to direct Ollama.
+
+QueueExpired remains an admission-only failure; the reservation lifetime is
+separate from inference execution. Omitted execution limits preserve the
+existing global transport-timeout behavior (not a wall-clock guarantee).
+Direct OllamaClient calls do not accept an explicit execution deadline; use
+CoordinatorClient. Keep client and service configuration consistent.
