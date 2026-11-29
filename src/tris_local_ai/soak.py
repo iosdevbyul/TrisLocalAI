@@ -21,6 +21,7 @@ def main() -> None:
     started = monotonic()
     completed = 0
     for index in range(args.rounds):
+        print(f"Round {index + 1}/{args.rounds}: running", flush=True)
         passed = validate(args.output_dir / f"round-{index + 1:03}.json", args.model)
         if passed:
             completed += 1
@@ -33,6 +34,7 @@ def main() -> None:
         (args.output_dir / "summary.json").write_text(
             json.dumps(summary, indent=2), encoding="utf-8"
         )
+        print(f"Round {index + 1}: {'PASSED' if passed else 'FAILED'}", flush=True)
         if not passed:
             raise SystemExit(1)
         if index + 1 < args.rounds:

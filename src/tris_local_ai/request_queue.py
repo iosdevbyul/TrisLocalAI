@@ -1,6 +1,7 @@
 """Bounded FIFO admission with one inference worker."""
 from collections.abc import Callable
 from concurrent.futures import Future
+from dataclasses import asdict
 from pathlib import Path
 from queue import Full, Queue
 from threading import Lock, Thread
@@ -10,6 +11,7 @@ from typing import NamedTuple
 from .diagnostics import Diagnostics
 from .engine import AIEngine, InferenceRequest, InferenceResponse
 from .exceptions import LocalAIError
+from .resource_manager import AdmissionDecision
 from .retry_policy import RetryPolicy
 
 
@@ -35,7 +37,7 @@ class _Job(NamedTuple):
 class RequestQueue:
     def __init__(
         self, engine: AIEngine, max_pending: int = 32,
-        admission: Callable[[], bool] | None = None,
+        admission: Callable[[], bool | AdmissionDecision] | None = None,
         queue_timeout: float = 1800.0, poll_seconds: float = 1.0,
         journal: Path | None = None,
     ) -> None:
@@ -125,8 +127,20 @@ class RequestQueue:
                     job.future.set_exception(error)
                 return False
             try:
-                permitted = self._admission is None or self._admission()
+                decision = True if self._admission is None else self._admission()
+                if isinstance(decision, AdmissionDecision):
+                    permitted = decision.permitted
+                    self.diagnostics.admission(
+                        job.request_id, decision.reasons, decision.warnings,
+                        asdict(decision.snapshot),
+                    )
+                else:
+                    permitted = decision
+                    self.diagnostics.admission(
+                        job.request_id, () if permitted else ("admission_denied",)
+                    )
             except OSError:
+                self.diagnostics.admission(job.request_id, ("resource_probe_error",))
                 failures += 1
                 delay = self._retry.delay(failures)
                 if delay is None:
@@ -134,6 +148,7 @@ class RequestQueue:
                         job.future.set_exception(CoordinatorUnavailable("Resource probe failed"))
                     return False
             except Exception as exc:  # noqa: BLE001 - keep worker alive on probe failures.
+                self.diagnostics.admission(job.request_id, ("resource_probe_error",))
                 if job.future.set_running_or_notify_cancel():
                     job.future.set_exception(CoordinatorUnavailable(type(exc).__name__))
                 return False

@@ -24,6 +24,7 @@ class Configuration:
     max_cpu_percent: float = 90.0
     max_swap_percent: float = 90.0
     resource_poll_seconds: float = 1.0
+    macos_high_swap_min_available_bytes: int = 3 * 1024**3
 
     def __post_init__(self) -> None:
         if self.max_parallel_requests != 1:
@@ -32,6 +33,8 @@ class Configuration:
             raise ValueError("Model keep-alive must be positive")
         if self.min_available_memory_bytes < 0 or self.resource_poll_seconds <= 0:
             raise ValueError("Invalid resource limits")
+        if self.macos_high_swap_min_available_bytes < 0:
+            raise ValueError("Invalid macOS high-swap memory threshold")
         if not 0 < self.max_cpu_percent <= 100 or not 0 < self.max_swap_percent <= 100:
             raise ValueError("Invalid resource percentage")
         if not self.model.strip():

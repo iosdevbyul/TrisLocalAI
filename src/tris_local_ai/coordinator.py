@@ -208,7 +208,7 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
         )
         queue = RequestQueue(
             managed_engine,
-            admission=ResourceManager(config).permits_inference if engine is None else None,
+            admission=ResourceManager(config).assess if engine is None else None,
             queue_timeout=config.queue_timeout,
             poll_seconds=config.resource_poll_seconds,
             journal=directory / "diagnostics.jsonl",

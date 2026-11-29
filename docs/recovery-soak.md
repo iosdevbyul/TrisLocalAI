@@ -18,7 +18,7 @@ marker. It never replays requests. Start the service explicitly afterward.
 
 Health checks service status and Ollama version, not actual inference.
 The soak command uses the real acceptance harness repeatedly and stops on
-failure. Reports contain host resource observations, not proof of absence of
+failure and prints each round's start and result. Reports contain host resource observations, not proof of absence of
 memory leaks. Actual host execution is required.
 
 Terminal request metadata is appended to diagnostics.jsonl in the private state
