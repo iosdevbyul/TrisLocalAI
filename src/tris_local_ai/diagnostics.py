@@ -29,6 +29,8 @@ class RequestRecord:
     admission_last_resources: dict[str, Any] | None = None
     kind: str = "inference"
     workload: str | None = None
+    model_digest: str | None = None
+    ollama_version: str | None = None
 
     def snapshot(self, now: float) -> dict[str, Any]:
         result = asdict(self)
@@ -92,6 +94,7 @@ class Diagnostics:
         self, request_id: str, state: str, error: str | None = None,
         prompt_tokens: int | None = None, completion_tokens: int | None = None,
         done_reason: str | None = None,
+        model_digest: str | None = None, ollama_version: str | None = None,
     ) -> None:
         with self._lock:
             record = self._live.pop(request_id)
@@ -101,6 +104,8 @@ class Diagnostics:
             record.prompt_tokens = prompt_tokens
             record.completion_tokens = completion_tokens
             record.done_reason = done_reason
+            record.model_digest = model_digest
+            record.ollama_version = ollama_version
             self._history.append(record)
             self._counts[state] = self._counts.get(state, 0) + 1
             self._persist(record)

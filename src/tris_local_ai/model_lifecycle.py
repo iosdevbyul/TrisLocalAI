@@ -4,6 +4,7 @@ from enum import Enum
 from threading import Lock
 
 from .engine import InferenceRequest, InferenceResponse
+from .model_identity import ModelIdentityRejected
 from .ollama_client import OllamaClient
 from .request_queue import CoordinatorUnavailable
 
@@ -46,6 +47,11 @@ class ModelLifecycleManager:
             self._active = request.model
         try:
             response = self._client._infer(request, self._keep_alive)
+        except ModelIdentityRejected:
+            with self._lock:
+                self._state = LifecycleState.IDLE
+                self._active = None
+            raise
         except Exception:
             with self._lock:
                 self._state = LifecycleState.UNKNOWN

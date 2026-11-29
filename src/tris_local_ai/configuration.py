@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .execution_policy import ExecutionPolicy
+from .model_identity import normalize_digest
 
 
 def _state_dir() -> Path:
@@ -37,6 +38,7 @@ class Configuration:
     reservation_max_seconds: float = 3600.0
     ollama_num_thread: int | None = None
     ollama_num_gpu: int | None = None
+    expected_model_digest: str | None = None
 
     @property
     def execution_policy(self) -> ExecutionPolicy:
@@ -57,7 +59,7 @@ class Configuration:
             "resource_poll_seconds", "macos_high_swap_min_available_bytes",
             "journal_max_bytes", "journal_backups",
             "max_context_tokens", "max_prediction_tokens", "reservation_max_seconds",
-            "ollama_num_thread", "ollama_num_gpu",
+            "ollama_num_thread", "ollama_num_gpu", "expected_model_digest",
         }
         for key, value in values.items():
             if key not in allowed:
@@ -68,12 +70,17 @@ class Configuration:
             )
             if key in ("ollama_num_thread", "ollama_num_gpu"):
                 valid = type(value) is int
+            if key == "expected_model_digest":
+                valid = type(value) is str
             if not valid or (type(value) is float and not math.isfinite(value)):
                 raise ValueError(f"Invalid configuration value: {key}")
         return cls(state_dir=directory, **values)
 
     def __post_init__(self) -> None:
         ExecutionPolicy(self.ollama_num_thread, self.ollama_num_gpu)
+        if self.expected_model_digest is not None:
+            object.__setattr__(self, "expected_model_digest",
+                               normalize_digest(self.expected_model_digest))
         if (
             type(self.reservation_max_seconds) not in (int, float)
             or not math.isfinite(self.reservation_max_seconds)

@@ -14,6 +14,7 @@ from typing import NamedTuple
 from .diagnostics import Diagnostics
 from .engine import AIEngine, InferenceRequest, InferenceResponse
 from .exceptions import InvalidRequest, LocalAIError
+from .model_identity import ModelIdentityRejected, ModelIdentityUnverified
 from .reservation import Reservation
 from .resource_manager import AdmissionDecision
 from .retry_policy import RetryPolicy
@@ -184,6 +185,16 @@ class RequestQueue:
                 started = monotonic()
                 try:
                     response = self._engine.infer(job.request)
+                    if job.request.require_model_identity or job.request.expected_model_digest:
+                        if (
+                            not response.model_digest or not response.ollama_version
+                            or (job.request.expected_model_digest is not None
+                                and response.model_digest != job.request.expected_model_digest)
+                        ):
+                            raise ModelIdentityUnverified("Missing or mismatched model identity")
+                except ModelIdentityRejected as exc:
+                    self.diagnostics.finished(job.request_id, "rejected", type(exc).__name__)
+                    job.future.set_exception(exc)
                 except Exception as exc:  # noqa: BLE001 - fail closed for any engine error.
                     with self._guard:
                         self._halted = True
@@ -200,6 +211,7 @@ class RequestQueue:
                         job.request_id, "completed", prompt_tokens=response.prompt_tokens,
                         completion_tokens=response.completion_tokens,
                         done_reason=response.done_reason,
+                        model_digest=response.model_digest, ollama_version=response.ollama_version,
                     )
                     job.future.set_result(response)
             finally:

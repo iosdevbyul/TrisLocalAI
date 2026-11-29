@@ -1,5 +1,6 @@
 """Synchronous Ollama adapter; not a shared coordinator."""
 import json
+from dataclasses import replace
 from typing import Any, Protocol
 from urllib.error import HTTPError as UrlHTTPError
 from urllib.error import URLError
@@ -8,6 +9,12 @@ from urllib.request import Request, urlopen
 from .configuration import Configuration
 from .engine import InferenceRequest, InferenceResponse
 from .exceptions import HTTPError, ProtocolError, TransportError
+from .model_identity import (
+    ModelIdentity,
+    ModelIdentityRejected,
+    ModelIdentityUnverified,
+    normalize_digest,
+)
 
 
 class Transport(Protocol):
@@ -92,6 +99,57 @@ class OllamaClient:
     def loaded_models(self) -> tuple[str, ...]:
         return self._models("/api/ps")
 
+    def _digest(self, path: str, model: str) -> str | None:
+        models = self._call(path).get("models")
+        if not isinstance(models, list):
+            raise ProtocolError("Missing models list")
+        matches: list[str] = []
+        for entry in models:
+            if not isinstance(entry, dict):
+                raise ProtocolError("Invalid model entry")
+            if entry.get("name") == model or entry.get("model") == model:
+                matches.append(normalize_digest(entry.get("digest")))
+        if len(matches) > 1:
+            raise ProtocolError("Ambiguous model identity")
+        return matches[0] if matches else None
+
+    def _before_identity(self, request: InferenceRequest) -> ModelIdentity | None:
+        pinned = self._config.expected_model_digest
+        expected = request.expected_model_digest
+        if not (pinned or expected or request.require_model_identity):
+            return None
+        try:
+            if pinned and (request.model != self._config.model or (expected and pinned != expected)):
+                raise ValueError("Conflicting model pin")
+            installed = self._digest("/api/tags", request.model)
+            loaded = self._digest("/api/ps", request.model)
+            version = self.version()
+            if (
+                installed is None or not version.strip()
+                or (loaded is not None and loaded != installed)
+                or (pinned is not None and installed != pinned)
+                or (expected is not None and installed != expected)
+            ):
+                raise ValueError("Model identity mismatch")
+            return ModelIdentity(installed, version)
+        except Exception as exc:  # noqa: BLE001 - no chat has been dispatched.
+            raise ModelIdentityRejected("Model identity rejected before dispatch") from exc
+
+    def _after_identity(
+        self, request: InferenceRequest, response: InferenceResponse, before: ModelIdentity,
+    ) -> InferenceResponse:
+        try:
+            if (
+                response.model != request.model
+                or self._digest("/api/tags", request.model) != before.digest
+                or self._digest("/api/ps", request.model) != before.digest
+                or self.version() != before.ollama_version
+            ):
+                raise ValueError("Model identity changed or unavailable")
+        except Exception as exc:  # noqa: BLE001 - a dispatched result cannot be trusted.
+            raise ModelIdentityUnverified("Dispatched result has unverified identity") from exc
+        return replace(response, model_digest=before.digest, ollama_version=before.ollama_version)
+
     def infer(self, request: InferenceRequest) -> InferenceResponse:
         return self._infer(request, None)
 
@@ -116,16 +174,20 @@ class OllamaClient:
             payload["options"] = options
         if request.think is not None:
             payload["think"] = request.think
+        before = self._before_identity(request)
         result = self._call("/api/chat", payload)
         message = result.get("message")
         if not isinstance(message, dict):
             raise ProtocolError("Missing chat message")
-        return self._response(result, _string(message, "content"))
+        response = self._response(result, _string(message, "content"))
+        return self._after_identity(request, response, before) if before else response
 
     def generate(
         self, model: str, prompt: str,
         format: dict[str, Any] | None = None,
     ) -> InferenceResponse:
+        if self._config.expected_model_digest is not None:
+            raise ModelIdentityRejected("Pinned model verification requires chat")
         if not model.strip() or not prompt.strip():
             raise ValueError("Model and prompt are required")
         payload: dict[str, Any] = {"model": model, "prompt": prompt, "stream": False}
