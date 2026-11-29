@@ -25,7 +25,7 @@ from .engine import (
     InferenceResponse,
     Message,
 )
-from .exceptions import InvalidRequest, LocalAIError
+from .exceptions import ExecutionTimedOut, InvalidRequest, LocalAIError
 from .model_identity import ModelIdentityRejected, ModelIdentityUnverified, normalize_digest
 from .model_lifecycle import ModelLifecycleManager
 from .ollama_client import OllamaClient
@@ -43,6 +43,7 @@ _MAX_FRAME = 2 * 1024 * 1024
 _RESERVATION_CAPABILITY = "external_compute_reservation"
 _EXECUTION_POLICY_CAPABILITY = "execution_policy"
 _MODEL_IDENTITY_CAPABILITY = "model_identity"
+_EXECUTION_TIMEOUT_CAPABILITY = "execution_timeout"
 _local_guard = Lock()
 _local_reservations: set[Path] = set()
 
@@ -80,7 +81,8 @@ def _encode(data: dict[str, Any]) -> bytes:
 def _request(data: dict[str, Any]) -> InferenceRequest:
     if data.keys() - {"client", "model", "messages", "format", "options", "think",
                       "protocol_version", "expected_execution_policy",
-                      "expected_model_digest", "require_model_identity"}:
+                      "expected_model_digest", "require_model_identity",
+                      "execution_timeout_seconds"}:
         raise InvalidRequest("Unsupported request field")
     model, messages, output_format = data.get("model"), data.get("messages"), data.get("format")
     if not isinstance(model, str) or not isinstance(messages, list):
@@ -98,6 +100,7 @@ def _request(data: dict[str, Any]) -> InferenceRequest:
     return InferenceRequest(
         model, tuple(parsed), output_format, data.get("options"), data.get("think"),
         data.get("expected_model_digest"), data.get("require_model_identity", False),
+        data.get("execution_timeout_seconds"),
     )
 
 
@@ -118,8 +121,9 @@ def _contract(config: Configuration) -> dict[str, Any]:
         "protocol_version": PROTOCOL_VERSION,
         "capabilities": [
             *CAPABILITIES, _RESERVATION_CAPABILITY, _EXECUTION_POLICY_CAPABILITY,
-            _MODEL_IDENTITY_CAPABILITY,
+            _MODEL_IDENTITY_CAPABILITY, _EXECUTION_TIMEOUT_CAPABILITY,
         ],
+        "max_execution_timeout_seconds": min(config.request_timeout, 86400),
         "expected_model_digest": config.expected_model_digest,
         "execution_policy": config.execution_policy.options(),
         "reservation_max_seconds": config.reservation_max_seconds,
@@ -240,7 +244,8 @@ class _Handler(socketserver.StreamRequestHandler):
             if (
                 (data.get("options") is not None or data.get("think") is not None
                  or "protocol_version" in data or "expected_execution_policy" in data
-                 or "expected_model_digest" in data or "require_model_identity" in data)
+                 or "expected_model_digest" in data or "require_model_identity" in data
+                 or "execution_timeout_seconds" in data)
                 and (not negotiated or data.get("protocol_version") != PROTOCOL_VERSION)
             ):
                 raise InvalidRequest("Extended contract requires negotiation")
@@ -249,6 +254,11 @@ class _Handler(socketserver.StreamRequestHandler):
             request = _request(data)
             if isinstance(server.engine, ModelLifecycleManager):
                 _validate_policy(request, server.config)
+            if (
+                request.execution_timeout_seconds is not None
+                and request.execution_timeout_seconds > server.config.request_timeout
+            ):
+                raise InvalidRequest("Execution timeout exceeds coordinator ceiling")
             future = server.queue.submit(request, client)
             submitted = True
             # Wait for admission, not for execution: an active inference is never retried.
@@ -277,7 +287,7 @@ class _Handler(socketserver.StreamRequestHandler):
             encoded = _encode(reply)
         except (
             QueueFull, QueueExpired, CoordinatorUnavailable,
-            ModelIdentityRejected, ModelIdentityUnverified,
+            ModelIdentityRejected, ModelIdentityUnverified, ExecutionTimedOut,
         ) as exc:
             encoded = _encode({"ok": False, "error": type(exc).__name__})
         except (TypeError, ValueError, UnicodeError):
@@ -393,9 +403,12 @@ class CoordinatorClient:
         extended = (
             require_response_metadata or request.options is not None or request.think is not None
             or expected_execution_policy is not None or identity_required
+            or request.execution_timeout_seconds is not None
         )
         if extended:
             data["protocol_version"] = PROTOCOL_VERSION
+            if request.execution_timeout_seconds is not None:
+                data["execution_timeout_seconds"] = request.execution_timeout_seconds
             if identity_required:
                 data["require_model_identity"] = True
                 if request.expected_model_digest is not None:
@@ -426,6 +439,8 @@ class CoordinatorClient:
                             or (expected_execution_policy is not None
                                 and _EXECUTION_POLICY_CAPABILITY not in capabilities)
                             or (identity_required and _MODEL_IDENTITY_CAPABILITY not in capabilities)
+                            or (request.execution_timeout_seconds is not None
+                                and _EXECUTION_TIMEOUT_CAPABILITY not in capabilities)
                         ):
                             raise InvalidRequest("Coordinator contract incompatible")
                     connection.sendall(payload)
@@ -438,6 +453,8 @@ class CoordinatorClient:
             error = reply.get("error")
             if error == "InvalidRequest":
                 raise InvalidRequest("Coordinator rejected request before dispatch")
+            if error == "ExecutionTimedOut":
+                raise ExecutionTimedOut("Execution deadline elapsed; do not replay")
             if error == "ModelIdentityRejected":
                 raise ModelIdentityRejected("Model identity rejected before dispatch")
             if error == "ModelIdentityUnverified":
@@ -515,6 +532,7 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
             journal_backups=config.journal_backups,
             reservation_max_seconds=config.reservation_max_seconds,
             reservation_marker=external_marker,
+            max_execution_timeout_seconds=config.request_timeout,
         )
         clean = False
         try:
