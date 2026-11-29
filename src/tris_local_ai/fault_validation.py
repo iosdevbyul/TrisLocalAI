@@ -54,7 +54,6 @@ def validate_fault() -> dict[str, bool]:
     with tempfile.TemporaryDirectory(prefix="tla-", dir="/tmp") as directory:
         path = Path(directory)
         config = Configuration(state_dir=path)
-        request = InferenceRequest("fake", (Message("user", "original"),))
         server = _start(path, True)
         client: subprocess.Popen[bytes] | None = None
         checks: dict[str, bool] = {}
@@ -69,9 +68,12 @@ def validate_fault() -> dict[str, bool]:
             while True:
                 live = CoordinatorClient(config).status()["live"]
                 trace = path / "dispatches"
-                if any(row["state"] == "running" for row in live) and trace.exists():
-                    if trace.read_text(encoding="utf-8").splitlines() == ["original"]:
-                        break
+                if (
+                    any(row["state"] == "running" for row in live)
+                    and trace.exists()
+                    and trace.read_text(encoding="utf-8").splitlines() == ["original"]
+                ):
+                    break
                 if monotonic() >= deadline or client.poll() is not None:
                     raise RuntimeError("Request did not reach controlled engine")
                 sleep(0.02)

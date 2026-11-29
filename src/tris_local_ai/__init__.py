@@ -6,7 +6,14 @@ from .ollama_client import OllamaClient
 from .request_queue import CoordinatorUnavailable, QueueExpired, QueueFull
 
 __all__ = [
-    "AIEngine", "Configuration", "InferenceRequest", "InferenceResponse",
-    "Message", "OllamaClient", "LocalAIError", "CoordinatorUnavailable",
-    "QueueExpired", "QueueFull",
+    "AIEngine",
+    "Configuration",
+    "CoordinatorUnavailable",
+    "InferenceRequest",
+    "InferenceResponse",
+    "LocalAIError",
+    "Message",
+    "OllamaClient",
+    "QueueExpired",
+    "QueueFull",
 ]
