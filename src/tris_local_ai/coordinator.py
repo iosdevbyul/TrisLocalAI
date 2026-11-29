@@ -58,6 +58,9 @@ def _encode(data: dict[str, Any]) -> bytes:
 
 
 def _request(data: dict[str, Any]) -> InferenceRequest:
+    if data.keys() - {"client", "model", "messages", "format", "options", "think",
+                      "protocol_version"}:
+        raise InvalidRequest("Unsupported request field")
     model, messages, output_format = data.get("model"), data.get("messages"), data.get("format")
     if not isinstance(model, str) or not isinstance(messages, list):
         raise TypeError("Invalid request")
@@ -165,7 +168,8 @@ class _Handler(socketserver.StreamRequestHandler):
             if not isinstance(client, str) or not 1 <= len(client) <= 80:
                 raise ValueError("Invalid client label")
             if (
-                (data.get("options") is not None or data.get("think") is not None)
+                (data.get("options") is not None or data.get("think") is not None
+                 or "protocol_version" in data)
                 and (not negotiated or data.get("protocol_version") != PROTOCOL_VERSION)
             ):
                 raise InvalidRequest("Extended contract requires negotiation")
@@ -229,14 +233,18 @@ class CoordinatorClient:
             raise LocalAIError("Status unavailable")
         return status
 
-    def infer(self, request: InferenceRequest) -> InferenceResponse:
+    def infer(
+        self, request: InferenceRequest, *, require_response_metadata: bool = False
+    ) -> InferenceResponse:
         data: dict[str, Any] = {
             "client": self._client,
             "model": request.model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
             "format": request.format,
         }
-        extended = request.options is not None or request.think is not None
+        extended = (
+            require_response_metadata or request.options is not None or request.think is not None
+        )
         if extended:
             data["protocol_version"] = PROTOCOL_VERSION
             if request.options is not None:
@@ -282,6 +290,14 @@ class CoordinatorClient:
         model, content = reply.get("model"), reply.get("content")
         if not isinstance(model, str) or not isinstance(content, str):
             raise LocalAIError("Invalid IPC response")
+        if extended and (
+            not {"done_reason", "request_id", "queue_duration_ms", "inference_duration_ms"}
+            <= reply.keys()
+            or not reply.get("request_id")
+            or reply.get("queue_duration_ms") is None
+            or reply.get("inference_duration_ms") is None
+        ):
+            raise LocalAIError("Missing negotiated response metadata; do not replay")
         return InferenceResponse(
             model, content, _optional_tokens(reply, "prompt_tokens"),
             _optional_tokens(reply, "completion_tokens"),

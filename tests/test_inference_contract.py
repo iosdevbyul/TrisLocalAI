@@ -128,13 +128,19 @@ def test_ipc_contract(tmp_path: Path) -> None:
                         assert _read(stream)["ok"] is True
                 assert "options" not in calls[-1]
                 assert "think" not in calls[-1]
+                result = client.infer(
+                    InferenceRequest(config.model, messages), require_response_metadata=True,
+                )
+                assert result.done_reason == "length"
+                assert result.request_id is not None
             finally:
                 server.shutdown()
                 worker.join()
                 queue.close()
 
 
-def test_old_server_rejects_negotiation_without_dispatch() -> None:
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_old_server_rejects_negotiation_without_dispatch(metadata_only: bool) -> None:
     import tempfile
 
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
@@ -159,8 +165,23 @@ def test_old_server_rejects_negotiation_without_dispatch() -> None:
             try:
                 with pytest.raises(InvalidRequest):
                     CoordinatorClient(config).infer(InferenceRequest(
-                        config.model, (Message("user", "hello"),), think=False,
-                    ))
+                        config.model, (Message("user", "hello"),),
+                        think=None if metadata_only else False,
+                    ), require_response_metadata=metadata_only)
             finally:
                 worker.join(5)
             assert received == [{"operation": "negotiate"}]
+
+
+def test_unknown_fields_and_named_thinking_rejected() -> None:
+    data: dict[str, Any] = {
+        "model": "test", "messages": [{"role": "user", "content": "hello"}],
+    }
+    with pytest.raises(InvalidRequest):
+        _request({**data, "keep_alive": 0})
+    with pytest.raises(InvalidRequest):
+        _request({**data, "think": "high"})
+    with pytest.raises(InvalidRequest):
+        _request({**data, "options": {"temperature": 10**1000}})
+    with pytest.raises(InvalidRequest):
+        _request({**data, "options": {"top_k": 2**31}})

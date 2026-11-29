@@ -55,3 +55,25 @@ Use matching configuration and pin the dependency to an approved revision.
 
 The isolated fault-validation command uses a fake engine and does not interrupt
 the installed coordinator. See release-readiness.md for acceptance gates.
+
+### Contract v2 limits and compatibility
+
+`think` accepts bool or None only. Named thinking levels are intentionally
+unsupported until model-specific capability verification is available.
+A bool is forwarded exactly; Ollama may apply model-specific thinking behavior.
+Verify the actual installed model/version before relying on disabled thinking.
+See https://docs.ollama.com/capabilities/thinking.
+
+For callers that need response metadata even without generation options, use
+`client.infer(request, require_response_metadata=True)`. This negotiates v2
+before dispatch and rejects an old coordinator. A missing upstream done_reason
+is still None; applications must decide whether the response is usable.
+Missing negotiated coordinator metadata is an uncertain-result error, not a
+safe-to-retry rejection.
+
+Integer generation options must be nonnegative signed 32-bit integers;
+num_ctx and num_predict must be positive (no unlimited sentinel).
+Numeric sampling options must be finite, nonnegative and within float32 range;
+top_p must be between 0 and 1. Operator ceilings constrain explicit token
+options only. Omitted options retain upstream defaults. Resource sampling
+does not reserve memory or guarantee model capacity.
