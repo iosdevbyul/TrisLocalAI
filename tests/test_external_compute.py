@@ -4,12 +4,19 @@ import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from itertools import pairwise
 from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
 
-from tris_local_ai import Configuration, InferenceRequest, InferenceResponse, InvalidRequest, Message
+from tris_local_ai import (
+    Configuration,
+    InferenceRequest,
+    InferenceResponse,
+    InvalidRequest,
+    Message,
+)
 from tris_local_ai.coordinator import CoordinatorClient, _Server
 from tris_local_ai.recovery import recover
 from tris_local_ai.request_queue import CoordinatorUnavailable, QueueExpired, RequestQueue
@@ -80,7 +87,7 @@ def test_shared_fifo_and_explicit_release() -> None:
         assert [r["kind"] for r in records] == [
             "external_compute", "inference", "external_compute",
         ]
-        assert all(a["finished"] <= b["started"] for a, b in zip(records, records[1:]))
+        assert all(a["finished"] <= b["started"] for a, b in pairwise(records))
     finally:
         queue.close()
 
@@ -120,9 +127,11 @@ def test_ipc_normal_release_and_nested_rejection() -> None:
 
 def test_exception_leaves_uncertain_marker() -> None:
     with running() as (config, queue, engine):
-        with pytest.raises(RuntimeError, match="training failed"):
-            with CoordinatorClient(config, "training").reserve_compute("training"):
-                raise RuntimeError("training failed")
+        with (
+            pytest.raises(RuntimeError, match="training failed"),
+            CoordinatorClient(config, "training").reserve_compute("training"),
+        ):
+            raise RuntimeError("training failed")
         wait_halted(queue)
         assert (config.state_dir / "external-compute-active").exists()
         assert engine.calls == []
@@ -132,9 +141,11 @@ def test_exception_leaves_uncertain_marker() -> None:
 
 def test_expired_active_reservation_never_releases_slot() -> None:
     with running(max_seconds=0.1) as (config, queue, engine):
-        with pytest.raises(CoordinatorUnavailable):
-            with CoordinatorClient(config, "training").reserve_compute("training"):
-                wait_halted(queue)
+        with (
+            pytest.raises(CoordinatorUnavailable),
+            CoordinatorClient(config, "training").reserve_compute("training"),
+        ):
+            wait_halted(queue)
         assert (config.state_dir / "external-compute-active").exists()
         assert engine.calls == []
 
