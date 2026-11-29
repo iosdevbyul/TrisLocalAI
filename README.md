@@ -40,7 +40,40 @@ The call is synchronous. QueueFull and QueueExpired indicate admission failure;
 CoordinatorUnavailable or other LocalAIError may indicate uncertain inference
 outcome. Do not automatically retry uncertain outcomes or fall back to direct
 Ollama. No streaming or arbitrary generation options in the shared contract.
+
+Protocol v2 supports optional temperature, seed, num_ctx, num_predict, top_p,
+top_k, repeat_penalty and top-level think. Extended requests negotiate on the
+same IPC connection before submission; old clients remain supported. The
+coordinator permits its configured model and rejects explicit context or
+prediction limits above its operator-configured ceilings (8192 and 4096 by
+default). These ceilings are provisional, not measured memory reservations.
+The existing resource gate, global timeouts and keep-alive remain in force.
+Responses expose raw optional done_reason, coordinator request_id and measured
+queue/inference durations in milliseconds. Missing upstream metadata remains
+None. The shared API remains chat-only. No automatic inference retry.
 Use matching configuration and pin the dependency to an approved revision.
 
 The isolated fault-validation command uses a fake engine and does not interrupt
 the installed coordinator. See release-readiness.md for acceptance gates.
+
+### Contract v2 limits and compatibility
+
+`think` accepts bool or None only. Named thinking levels are intentionally
+unsupported until model-specific capability verification is available.
+A bool is forwarded exactly; Ollama may apply model-specific thinking behavior.
+Verify the actual installed model/version before relying on disabled thinking.
+See https://docs.ollama.com/capabilities/thinking.
+
+For callers that need response metadata even without generation options, use
+`client.infer(request, require_response_metadata=True)`. This negotiates v2
+before dispatch and rejects an old coordinator. A missing upstream done_reason
+is still None; applications must decide whether the response is usable.
+Missing negotiated coordinator metadata is an uncertain-result error, not a
+safe-to-retry rejection.
+
+Integer generation options must be nonnegative signed 32-bit integers;
+num_ctx and num_predict must be positive (no unlimited sentinel).
+Numeric sampling options must be finite, nonnegative and within float32 range;
+top_p must be between 0 and 1. Operator ceilings constrain explicit token
+options only. Omitted options retain upstream defaults. Resource sampling
+does not reserve memory or guarantee model capacity.

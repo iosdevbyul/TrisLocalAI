@@ -1,6 +1,7 @@
 """Local IPC coordinator. Only the service owns the inference engine."""
 import argparse
 import json
+import math
 import os
 import signal
 import socket
@@ -10,8 +11,16 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from .configuration import Configuration
-from .engine import AIEngine, InferenceRequest, InferenceResponse, Message
-from .exceptions import LocalAIError
+from .engine import (
+    CAPABILITIES,
+    PROTOCOL_VERSION,
+    SUPPORTED_OPTIONS,
+    AIEngine,
+    InferenceRequest,
+    InferenceResponse,
+    Message,
+)
+from .exceptions import InvalidRequest, LocalAIError
 from .model_lifecycle import ModelLifecycleManager
 from .ollama_client import OllamaClient
 from .recovery import recover
@@ -49,6 +58,9 @@ def _encode(data: dict[str, Any]) -> bytes:
 
 
 def _request(data: dict[str, Any]) -> InferenceRequest:
+    if data.keys() - {"client", "model", "messages", "format", "options", "think",
+                      "protocol_version"}:
+        raise InvalidRequest("Unsupported request field")
     model, messages, output_format = data.get("model"), data.get("messages"), data.get("format")
     if not isinstance(model, str) or not isinstance(messages, list):
         raise TypeError("Invalid request")
@@ -62,7 +74,57 @@ def _request(data: dict[str, Any]) -> InferenceRequest:
         parsed.append(Message(role, content))
     if output_format is not None and output_format != "json" and not isinstance(output_format, dict):
         raise ValueError("Invalid output format")
-    return InferenceRequest(model, tuple(parsed), output_format)
+    return InferenceRequest(
+        model, tuple(parsed), output_format, data.get("options"), data.get("think")
+    )
+
+
+def _validate_policy(request: InferenceRequest, config: Configuration) -> None:
+    if request.model != config.model:
+        raise InvalidRequest("Model not permitted by coordinator")
+    options = request.options or {}
+    for key, limit in (
+        ("num_ctx", config.max_context_tokens),
+        ("num_predict", config.max_prediction_tokens),
+    ):
+        if key in options and options[key] > limit:
+            raise InvalidRequest("Generation option exceeds coordinator ceiling")
+
+
+def _contract(config: Configuration) -> dict[str, Any]:
+    return {
+        "protocol_version": PROTOCOL_VERSION,
+        "capabilities": list(CAPABILITIES),
+        "supported_options": sorted(SUPPORTED_OPTIONS),
+        "model": config.model,
+        "max_context_tokens": config.max_context_tokens,
+        "max_prediction_tokens": config.max_prediction_tokens,
+    }
+
+
+def _optional_string(data: dict[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    if value is not None and not isinstance(value, str):
+        raise LocalAIError("Invalid IPC response metadata")
+    return value
+
+
+def _optional_tokens(data: dict[str, Any], key: str) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise LocalAIError("Invalid IPC token count")
+    return int(value)
+
+
+def _optional_duration(data: dict[str, Any], key: str) -> float | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise LocalAIError("Invalid IPC duration")
+    return float(value)
 
 
 def _path(config: Configuration) -> Path:
@@ -86,10 +148,16 @@ class _Handler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         server = cast(_Server, self.server)
         self.request.settimeout(5.0)
+        submitted = False
         try:
             data = _read(self.rfile)
+            negotiated = data.get("operation") == "negotiate"
+            if negotiated:
+                self.wfile.write(_encode({"ok": True, **_contract(server.config)}))
+                data = _read(self.rfile)
             if data.get("operation") == "status":
                 status = server.queue.diagnostics.snapshot()
+                status.update(_contract(server.config))
                 status["halted"] = server.queue.halted
                 status["resources"] = asdict(sample_resources())
                 if isinstance(server.engine, ModelLifecycleManager):
@@ -99,8 +167,17 @@ class _Handler(socketserver.StreamRequestHandler):
             client = data.get("client", "anonymous")
             if not isinstance(client, str) or not 1 <= len(client) <= 80:
                 raise ValueError("Invalid client label")
+            if (
+                (data.get("options") is not None or data.get("think") is not None
+                 or "protocol_version" in data)
+                and (not negotiated or data.get("protocol_version") != PROTOCOL_VERSION)
+            ):
+                raise InvalidRequest("Extended contract requires negotiation")
             request = _request(data)
+            if isinstance(server.engine, ModelLifecycleManager):
+                _validate_policy(request, server.config)
             future = server.queue.submit(request, client)
+            submitted = True
             # Wait for admission, not for execution: an active inference is never retried.
             from time import monotonic, sleep
 
@@ -117,12 +194,17 @@ class _Handler(socketserver.StreamRequestHandler):
                 "ok": True, "model": response.model, "content": response.content,
                 "prompt_tokens": response.prompt_tokens,
                 "completion_tokens": response.completion_tokens,
+                "done_reason": response.done_reason,
+                "request_id": response.request_id,
+                "queue_duration_ms": response.queue_duration_ms,
+                "inference_duration_ms": response.inference_duration_ms,
             }
             encoded = _encode(reply)
         except (QueueFull, QueueExpired, CoordinatorUnavailable) as exc:
             encoded = _encode({"ok": False, "error": type(exc).__name__})
         except (TypeError, ValueError, UnicodeError):
-            encoded = _encode({"ok": False, "error": "InvalidRequest"})
+            error = "InferenceFailed" if submitted else "InvalidRequest"
+            encoded = _encode({"ok": False, "error": error})
         except Exception:  # noqa: BLE001 - IPC boundary must redact arbitrary engine errors.
             encoded = _encode({"ok": False, "error": "InferenceFailed"})
         try:
@@ -151,26 +233,53 @@ class CoordinatorClient:
             raise LocalAIError("Status unavailable")
         return status
 
-    def infer(self, request: InferenceRequest) -> InferenceResponse:
-        payload = _encode({
+    def infer(
+        self, request: InferenceRequest, *, require_response_metadata: bool = False
+    ) -> InferenceResponse:
+        data: dict[str, Any] = {
             "client": self._client,
             "model": request.model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
             "format": request.format,
-        })
+        }
+        extended = (
+            require_response_metadata or request.options is not None or request.think is not None
+        )
+        if extended:
+            data["protocol_version"] = PROTOCOL_VERSION
+            if request.options is not None:
+                data["options"] = dict(request.options)
+            if request.think is not None:
+                data["think"] = request.think
+        payload = _encode(data)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                 connection.settimeout(
                     self._config.queue_timeout + self._config.request_timeout + 10
                 )
                 connection.connect(str(_path(self._config)))
-                connection.sendall(payload)
                 with connection.makefile("rb") as stream:
+                    if extended:
+                        connection.sendall(_encode({"operation": "negotiate"}))
+                        contract = _read(stream)
+                        capabilities = contract.get("capabilities")
+                        if (
+                            contract.get("ok") is not True
+                            or contract.get("protocol_version") != PROTOCOL_VERSION
+                            or not isinstance(capabilities, list)
+                            or not all(item in capabilities for item in CAPABILITIES)
+                        ):
+                            raise InvalidRequest("Coordinator contract incompatible")
+                    connection.sendall(payload)
                     reply = _read(stream)
+        except InvalidRequest:
+            raise
         except (OSError, TypeError, ValueError) as exc:
             raise CoordinatorUnavailable("IPC failed; inference outcome may be unknown") from exc
         if reply.get("ok") is not True:
             error = reply.get("error")
+            if error == "InvalidRequest":
+                raise InvalidRequest("Coordinator rejected request before dispatch")
             if error == "QueueFull":
                 raise QueueFull("Inference queue is full")
             if error == "QueueExpired":
@@ -181,8 +290,20 @@ class CoordinatorClient:
         model, content = reply.get("model"), reply.get("content")
         if not isinstance(model, str) or not isinstance(content, str):
             raise LocalAIError("Invalid IPC response")
+        if extended and (
+            not {"done_reason", "request_id", "queue_duration_ms", "inference_duration_ms"}
+            <= reply.keys()
+            or not reply.get("request_id")
+            or reply.get("queue_duration_ms") is None
+            or reply.get("inference_duration_ms") is None
+        ):
+            raise LocalAIError("Missing negotiated response metadata; do not replay")
         return InferenceResponse(
-            model, content, reply.get("prompt_tokens"), reply.get("completion_tokens")
+            model, content, _optional_tokens(reply, "prompt_tokens"),
+            _optional_tokens(reply, "completion_tokens"),
+            _optional_string(reply, "done_reason"), _optional_string(reply, "request_id"),
+            _optional_duration(reply, "queue_duration_ms"),
+            _optional_duration(reply, "inference_duration_ms"),
         )
 
 

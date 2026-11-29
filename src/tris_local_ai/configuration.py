@@ -30,6 +30,8 @@ class Configuration:
 
     journal_max_bytes: int = 10 * 1024**2
     journal_backups: int = 3
+    max_context_tokens: int = 8192
+    max_prediction_tokens: int = 4096
 
     @classmethod
     def load(cls) -> "Configuration":
@@ -45,6 +47,7 @@ class Configuration:
             "min_available_memory_bytes", "max_cpu_percent", "max_swap_percent",
             "resource_poll_seconds", "macos_high_swap_min_available_bytes",
             "journal_max_bytes", "journal_backups",
+            "max_context_tokens", "max_prediction_tokens",
         }
         for key, value in values.items():
             if key not in allowed:
@@ -58,6 +61,11 @@ class Configuration:
         return cls(state_dir=directory, **values)
 
     def __post_init__(self) -> None:
+        if any(
+            type(value) is not int or value < 1
+            for value in (self.max_context_tokens, self.max_prediction_tokens)
+        ):
+            raise ValueError("Invalid generation ceilings")
         if self.journal_max_bytes < 1024 or not 1 <= self.journal_backups <= 20:
             raise ValueError("Invalid journal retention limits")
         if self.max_parallel_requests != 1:

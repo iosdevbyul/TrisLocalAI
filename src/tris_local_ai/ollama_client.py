@@ -110,6 +110,10 @@ class OllamaClient:
             payload["keep_alive"] = keep_alive
         if request.format is not None:
             payload["format"] = request.format
+        if request.options is not None:
+            payload["options"] = dict(request.options)
+        if request.think is not None:
+            payload["think"] = request.think
         result = self._call("/api/chat", payload)
         message = result.get("message")
         if not isinstance(message, dict):
@@ -132,9 +136,13 @@ class OllamaClient:
     def _response(result: dict[str, Any], content: str) -> InferenceResponse:
         if result.get("done") is not True:
             raise ProtocolError("Incomplete inference response")
+        done_reason = result.get("done_reason")
+        if done_reason is not None and not isinstance(done_reason, str):
+            raise ProtocolError("Invalid done_reason")
         return InferenceResponse(
             model=_string(result, "model"),
             content=content,
             prompt_tokens=_tokens(result, "prompt_eval_count"),
             completion_tokens=_tokens(result, "eval_count"),
+            done_reason=done_reason,
         )
