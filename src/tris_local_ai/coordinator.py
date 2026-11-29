@@ -136,7 +136,7 @@ class CoordinatorClient:
     def __init__(
         self, config: Configuration | None = None, client: str = "anonymous"
     ) -> None:
-        self._config = config or Configuration()
+        self._config = config or Configuration.load()
         self._client = client
 
     def status(self) -> dict[str, Any]:
@@ -212,6 +212,8 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
             queue_timeout=config.queue_timeout,
             poll_seconds=config.resource_poll_seconds,
             journal=directory / "diagnostics.jsonl",
+            journal_max_bytes=config.journal_max_bytes,
+            journal_backups=config.journal_backups,
         )
         clean = False
         try:
@@ -242,17 +244,17 @@ def main() -> None:
         print(json.dumps(CoordinatorClient().status(), indent=2))
     elif args.command == "recover":
         print(json.dumps({"recovered": recover(
-            Configuration(), confirmed_idle=args.confirm_ollama_idle
+            Configuration.load(), confirmed_idle=args.confirm_ollama_idle
         )}))
     elif args.command == "health":
         status = CoordinatorClient().status()
-        version = OllamaClient().version()
+        version = OllamaClient(Configuration.load()).version()
         healthy = not status["halted"] and not status["journal_error"]
         print(json.dumps({"healthy": healthy, "ollama_version": version}))
         raise SystemExit(0 if healthy else 1)
     else:
         signal.signal(signal.SIGTERM, _terminate)
-        serve(Configuration())
+        serve(Configuration.load())
 
 
 if __name__ == "__main__":

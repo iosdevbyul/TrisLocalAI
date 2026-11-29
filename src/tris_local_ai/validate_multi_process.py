@@ -61,7 +61,7 @@ def evaluate(
 
 
 def validate(output: Path, model: str) -> bool:
-    config = Configuration()
+    config = Configuration.load()
     client = CoordinatorClient(config)
     ollama = OllamaClient(config)
     before = client.status()
@@ -130,7 +130,7 @@ def validate(output: Path, model: str) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default=Configuration().model)
+    parser.add_argument("--model", default=Configuration.load().model)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--worker")
     args = parser.parse_args()

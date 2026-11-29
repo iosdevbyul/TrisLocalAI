@@ -10,7 +10,7 @@ from .validate_multi_process import validate
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default=Configuration().model)
+    parser.add_argument("--model", default=Configuration.load().model)
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--interval", type=float, default=30)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -22,7 +22,17 @@ def main() -> None:
     completed = 0
     for index in range(args.rounds):
         print(f"Round {index + 1}/{args.rounds}: running", flush=True)
-        passed = validate(args.output_dir / f"round-{index + 1:03}.json", args.model)
+        try:
+            passed = validate(args.output_dir / f"round-{index + 1:03}.json", args.model)
+        except Exception as exc:
+            (args.output_dir / "summary.json").write_text(
+                json.dumps({
+                    "requested_rounds": args.rounds, "completed_rounds": completed,
+                    "elapsed_seconds": monotonic() - started, "passed": False,
+                    "state": "failed", "error": type(exc).__name__,
+                }, indent=2), encoding="utf-8",
+            )
+            raise
         if passed:
             completed += 1
         summary = {
@@ -30,6 +40,9 @@ def main() -> None:
             "completed_rounds": completed,
             "elapsed_seconds": monotonic() - started,
             "passed": completed == args.rounds,
+            "state": "failed" if not passed else (
+                "completed" if completed == args.rounds else "running"
+            ),
         }
         (args.output_dir / "summary.json").write_text(
             json.dumps(summary, indent=2), encoding="utf-8"

@@ -10,3 +10,6 @@ dist/
 .env
 *.sqlite3
 *.log
+
+validation*.json
+soak-report*/

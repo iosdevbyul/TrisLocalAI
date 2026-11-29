@@ -25,11 +25,11 @@ the crash marker then requires operator recovery. Never clear it automatically.
 
 Set TRIS_LOCAL_AI_STATE_DIR consistently during installation and client use.
 The installed agent pins that state directory. To change it, stop and uninstall
-with the original configuration before reinstalling. Other configuration fields
-retain package defaults; there is no separate config file loader yet.
+with the original configuration before reinstalling. Optional config.toml in that state directory is read by the service and CLI clients.
+See release-readiness.md.
 
 Logs are in the private state directory under logs/. Journal and logs are
-retained on uninstall; no automatic rotation. Do not move the checkout or
+retained on uninstall; journal rotation is automatic, service log rotation is explicit. Do not move the checkout or
 delete its virtual environment while the agent is registered. Installation
 refuses an existing plist; stop/uninstall first to replace it. A failed install
 may leave the virtual environment in place.

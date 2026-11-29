@@ -37,11 +37,18 @@ class RequestRecord:
 
 
 class Diagnostics:
-    def __init__(self, history_size: int = 100, journal: Path | None = None) -> None:
+    def __init__(
+        self, history_size: int = 100, journal: Path | None = None,
+        max_bytes: int = 10 * 1024**2, backups: int = 3,
+    ) -> None:
+        if max_bytes < 1024 or not 1 <= backups <= 20:
+            raise ValueError("Invalid journal retention limits")
         if history_size < 1:
             raise ValueError("History size must be positive")
         self._lock = Lock()
         self._journal = journal
+        self._max_bytes = max_bytes
+        self._backups = backups
         self._journal_error = False
         self._live: dict[str, RequestRecord] = {}
         self._history: deque[RequestRecord] = deque(maxlen=history_size)
@@ -94,15 +101,33 @@ class Diagnostics:
         entry = record.snapshot(monotonic())
         entry["recorded_at_unix"] = time()
         try:
+            line = json.dumps(entry, allow_nan=False) + "\n"
+            self._rotate(len(line.encode("utf-8")))
             fd = os.open(
                 self._journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600
             )
             with os.fdopen(fd, "a", encoding="utf-8") as stream:
-                stream.write(json.dumps(entry, allow_nan=False) + "\n")
+                stream.write(line)
                 stream.flush()
                 os.fsync(stream.fileno())
         except (OSError, ValueError):
             self._journal_error = True
+
+    def _rotate(self, incoming: int) -> None:
+        path = self._journal
+        if path is None:
+            return
+        if path.is_symlink():
+            raise OSError("Unsafe journal path")
+        if not path.exists() or path.stat().st_size + incoming <= self._max_bytes:
+            return
+        for index in range(self._backups, 0, -1):
+            source = path if index == 1 else path.with_name(f"{path.name}.{index - 1}")
+            target = path.with_name(f"{path.name}.{index}")
+            if source.is_symlink() or target.is_symlink():
+                raise OSError("Unsafe journal backup path")
+            if source.exists():
+                source.replace(target)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

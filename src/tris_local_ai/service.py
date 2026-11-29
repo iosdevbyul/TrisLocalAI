@@ -31,11 +31,11 @@ def launch_agent(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("install", "start", "stop", "status", "uninstall"))
+    parser.add_argument("command", choices=("install", "start", "stop", "status", "uninstall", "rotate-logs"))
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("Launch agents require macOS")
-    config = Configuration()
+    config = Configuration.load()
     path = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
     domain = f"gui/{os.getuid()}"
     target = f"{domain}/{LABEL}"
@@ -63,6 +63,22 @@ def main() -> None:
         subprocess.run(["launchctl", "bootout", target], check=True)
     elif args.command == "status":
         subprocess.run(["launchctl", "print", target], check=True)
+    elif args.command == "rotate-logs":
+        result = subprocess.run(
+            ["launchctl", "print", target], check=False, capture_output=True
+        )
+        if result.returncode == 0:
+            parser.error("Stop the service before rotating logs")
+        with SharedProcessLock(config.state_dir):
+            logs = private_state_dir(config.state_dir / "logs")
+            for name in ("stdout.log", "stderr.log"):
+                source = logs / name
+                backup = logs / f"{name}.1"
+                if source.is_symlink() or backup.is_symlink():
+                    raise OSError("Unsafe log path")
+                if source.exists():
+                    source.replace(backup)
+        print("Service logs rotated; previous generation retained")
     else:
         # Refuse removal while a service is registered; never silently kill it.
         result = subprocess.run(
