@@ -110,3 +110,29 @@ Protocol remains v2; clients negotiate the additive
 `external_compute_reservation` capability before submission. Old inference
 clients remain compatible. Diagnostics distinguish `kind=external_compute`
 and `workload` from inference records, without storing training data.
+
+## Operator execution policy
+
+The optional TOML keys below are set in the shared state directory's
+config.toml by the operator, not by consumers. These are example values, not
+hardware defaults:
+
+    ollama_num_thread = 4
+    ollama_num_gpu = 0
+
+Absent keys preserve Ollama defaults. Explicit num_thread must be positive;
+num_gpu must be nonnegative. The coordinator forwards these exact values as
+Ollama runner options for every managed chat request. Consumer generation
+options still reject num_thread/num_gpu. Clients can require a specific
+operator configuration without changing it:
+
+    response = client.infer(
+        request, expected_execution_policy={"num_thread": 4, "num_gpu": 0},
+    )
+
+The additive v2 execution_policy capability is negotiated before submission.
+The server rejects mismatches before enqueue, including an unconfigured value.
+Status exposes the configured policy, not measured actual CPU threads or GPU
+usage. Ollama runner settings are provider requests, not OS enforcement.
+Actual backend behavior must be checked on the target machine. Python
+training thread settings remain the external application's responsibility.

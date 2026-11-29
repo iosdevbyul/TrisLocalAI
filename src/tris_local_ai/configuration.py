@@ -73,7 +73,7 @@ class Configuration:
         return cls(state_dir=directory, **values)
 
     def __post_init__(self) -> None:
-        self.execution_policy
+        ExecutionPolicy(self.ollama_num_thread, self.ollama_num_gpu)
         if (
             type(self.reservation_max_seconds) not in (int, float)
             or not math.isfinite(self.reservation_max_seconds)
