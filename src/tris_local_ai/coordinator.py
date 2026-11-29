@@ -121,8 +121,9 @@ def _contract(config: Configuration) -> dict[str, Any]:
         "protocol_version": PROTOCOL_VERSION,
         "capabilities": [
             *CAPABILITIES, _RESERVATION_CAPABILITY, _EXECUTION_POLICY_CAPABILITY,
-            _MODEL_IDENTITY_CAPABILITY, _EXECUTION_TIMEOUT_CAPABILITY,
+            _MODEL_IDENTITY_CAPABILITY, _EXECUTION_TIMEOUT_CAPABILITY, "resource_telemetry",
         ],
+        "telemetry_interval_seconds": config.telemetry_interval_seconds,
         "max_execution_timeout_seconds": min(config.request_timeout, 86400),
         "expected_model_digest": config.expected_model_digest,
         "execution_policy": config.execution_policy.options(),
@@ -283,6 +284,8 @@ class _Handler(socketserver.StreamRequestHandler):
                 "inference_duration_ms": response.inference_duration_ms,
                 "model_digest": response.model_digest,
                 "ollama_version": response.ollama_version,
+                "provider_timings_ns": response.provider_timings_ns,
+                "resource_telemetry": response.resource_telemetry,
             }
             encoded = _encode(reply)
         except (
@@ -491,13 +494,24 @@ class CoordinatorClient:
                     raise ValueError("Incomplete or mismatched model identity")
             except ValueError as exc:
                 raise ModelIdentityUnverified("Response identity unverified; do not replay") from exc
+        timings = reply.get("provider_timings_ns")
+        summary = reply.get("resource_telemetry")
+        if timings is not None and (
+            not isinstance(timings, dict)
+            or any(type(v) is not int or v < 0 for v in timings.values())
+        ):
+            raise LocalAIError("Invalid provider timing metadata; do not replay")
+        if summary is not None and (
+            not isinstance(summary, dict) or summary.get("scope") != "host"
+        ):
+            raise LocalAIError("Invalid resource telemetry; do not replay")
         return InferenceResponse(
             model, content, _optional_tokens(reply, "prompt_tokens"),
             _optional_tokens(reply, "completion_tokens"),
             _optional_string(reply, "done_reason"), _optional_string(reply, "request_id"),
             _optional_duration(reply, "queue_duration_ms"),
             _optional_duration(reply, "inference_duration_ms"),
-            digest, version,
+            digest, version, timings, summary,
         )
 
 
@@ -533,6 +547,8 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
             reservation_max_seconds=config.reservation_max_seconds,
             reservation_marker=external_marker,
             max_execution_timeout_seconds=config.request_timeout,
+            telemetry_sample=sample_resources if engine is None else None,
+            telemetry_interval_seconds=config.telemetry_interval_seconds,
         )
         clean = False
         try:

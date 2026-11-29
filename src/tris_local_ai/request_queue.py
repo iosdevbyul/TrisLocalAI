@@ -68,6 +68,7 @@ class RequestQueue:
             raise ValueError("Invalid reservation duration")
         if not math.isfinite(max_execution_timeout_seconds) or max_execution_timeout_seconds <= 0:
             raise ValueError("Invalid execution timeout ceiling")
+        self._telemetry_gate = Lock()
         self._telemetry_sample = telemetry_sample
         self._telemetry_interval = telemetry_interval_seconds
         self._max_execution_timeout_seconds = max_execution_timeout_seconds
@@ -145,6 +146,7 @@ class RequestQueue:
         monitor = ResourceTelemetry(
             self._telemetry_sample, self._telemetry_interval,
             lambda summary: self.diagnostics.telemetry(request_id, summary),
+            self._telemetry_gate,
         )
         try:
             monitor.start()

@@ -1,7 +1,7 @@
 """Bounded observational host telemetry; never a workload attribution or admission gate."""
 from collections.abc import Callable
 from dataclasses import asdict
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Any
 
@@ -11,11 +11,12 @@ from .resource_manager import ResourceSnapshot
 class ResourceTelemetry:
     def __init__(
         self, sample: Callable[[], ResourceSnapshot], interval: float,
-        publish: Callable[[dict[str, Any]], None],
+        publish: Callable[[dict[str, Any]], None], gate: Lock,
     ) -> None:
         self._sample = sample
         self._interval = interval
         self._publish = publish
+        self._gate = gate
         self._stop = Event()
         self._started = monotonic()
         self._data: dict[str, Any] = {
@@ -59,15 +60,24 @@ class ResourceTelemetry:
         self._publish(dict(self._data))
 
     def _run(self) -> None:
-        self._observe()
-        while not self._stop.wait(self._interval):
+        try:
             self._observe()
-        self._observe()
-        self._data["closed"] = True
-        self._publish(dict(self._data))
+            while not self._stop.wait(self._interval):
+                self._observe()
+            self._observe()
+            self._data["closed"] = True
+            self._publish(dict(self._data))
+        finally:
+            self._gate.release()
 
     def start(self) -> None:
-        self._thread.start()
+        if not self._gate.acquire(blocking=False):
+            raise RuntimeError("Previous sampler still active")
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self._gate.release()
+            raise
 
     def stop(self) -> None:
         # Bound the queue's wait even if an OS sampling call becomes stuck.
