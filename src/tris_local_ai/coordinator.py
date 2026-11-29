@@ -164,9 +164,11 @@ class _Handler(socketserver.StreamRequestHandler):
             client = data.get("client", "anonymous")
             if not isinstance(client, str) or not 1 <= len(client) <= 80:
                 raise ValueError("Invalid client label")
-            if data.get("options") is not None or data.get("think") is not None:
-                if not negotiated or data.get("protocol_version") != PROTOCOL_VERSION:
-                    raise InvalidRequest("Extended contract requires negotiation")
+            if (
+                (data.get("options") is not None or data.get("think") is not None)
+                and (not negotiated or data.get("protocol_version") != PROTOCOL_VERSION)
+            ):
+                raise InvalidRequest("Extended contract requires negotiation")
             request = _request(data)
             if isinstance(server.engine, ModelLifecycleManager):
                 _validate_policy(request, server.config)

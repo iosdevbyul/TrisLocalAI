@@ -59,9 +59,12 @@ class InferenceRequest:
             raise InvalidRequest("Model and messages are required")
         if self.options is not None:
             object.__setattr__(self, "options", _options(self.options))
-        if self.think is not None and type(self.think) is not bool:
-            if self.think not in ("low", "medium", "high"):
-                raise InvalidRequest("Unsupported think value")
+        if (
+            self.think is not None
+            and type(self.think) is not bool
+            and self.think not in ("low", "medium", "high")
+        ):
+            raise InvalidRequest("Unsupported think value")
 
 
 @dataclass(frozen=True, slots=True)
