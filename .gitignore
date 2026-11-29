@@ -13,3 +13,4 @@ dist/
 
 validation*.json
 soak-report*/
+fault-validation*.json

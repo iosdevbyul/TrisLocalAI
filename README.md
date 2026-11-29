@@ -19,3 +19,28 @@ See [installation](docs/installation.md), [real validation](docs/real-validation
 and [recovery](docs/recovery-soak.md).
 
 See [release readiness](docs/release-readiness.md) for configuration, retention and upgrade checks.
+
+## Client API
+
+Use the installed coordinator, not a separate direct Ollama connection:
+
+    from tris_local_ai import Configuration, InferenceRequest, Message
+    from tris_local_ai.coordinator import CoordinatorClient
+
+    config = Configuration.load()
+    client = CoordinatorClient(config, client="my-application")
+    response = client.infer(InferenceRequest(
+        config.model,
+        (Message("user", "Return a JSON object."),),
+        format="json",
+    ))
+    print(response.content)
+
+The call is synchronous. QueueFull and QueueExpired indicate admission failure;
+CoordinatorUnavailable or other LocalAIError may indicate uncertain inference
+outcome. Do not automatically retry uncertain outcomes or fall back to direct
+Ollama. No streaming or arbitrary generation options in the shared contract.
+Use matching configuration and pin the dependency to an approved revision.
+
+The isolated fault-validation command uses a fake engine and does not interrupt
+the installed coordinator. See release-readiness.md for acceptance gates.

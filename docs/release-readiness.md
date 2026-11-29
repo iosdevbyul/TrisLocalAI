@@ -52,3 +52,27 @@ isolated environment, actual application integration, and target-host
 resource behavior. A failed or interrupted inference must never be
 automatically replayed. A loaded Ollama model does not prove idle.
 No release tag is created by this change.
+
+## Isolated active-dispatch crash acceptance
+
+Run tris-local-ai-fault-validate --output fault-validation.json. The harness
+creates its own short temporary Unix socket path and starts a controlled fake
+engine in a child coordinator. It observes dispatch, kills only that child,
+checks the client receives an uncertain outcome, verifies restart rejection,
+then acknowledges recovery because the fake engine died with the child.
+A fresh request must succeed without replaying the original. CI runs this
+same process-level test. It never contacts Ollama or the installed service.
+
+This is not a real Ollama active-crash test. In production Ollama can continue
+inference after its client dies. Recovery still requires independent operator
+confirmation that the external engine is idle.
+
+## Release gates
+
+- All CI jobs successful on the candidate commit.
+- Target Intel Mac upgrade, health, real two-client acceptance and soak pass.
+- Isolated active-dispatch fault acceptance passes.
+- Real application client integration and uncertain-outcome handling checked.
+- Extended operation and actual resource limits reviewed; baseline 9-minute
+  soak is not sufficient evidence for an unattended 24-hour deployment.
+- Explicit release approval, then version bump, CI, immutable tag and release.
