@@ -26,6 +26,7 @@ from .engine import (
     Message,
 )
 from .exceptions import InvalidRequest, LocalAIError
+from .model_identity import ModelIdentityRejected, ModelIdentityUnverified, normalize_digest
 from .model_lifecycle import ModelLifecycleManager
 from .ollama_client import OllamaClient
 from .recovery import recover
@@ -41,6 +42,7 @@ from .shared_process_lock import SharedProcessLock, private_state_dir
 _MAX_FRAME = 2 * 1024 * 1024
 _RESERVATION_CAPABILITY = "external_compute_reservation"
 _EXECUTION_POLICY_CAPABILITY = "execution_policy"
+_MODEL_IDENTITY_CAPABILITY = "model_identity"
 _local_guard = Lock()
 _local_reservations: set[Path] = set()
 
@@ -77,7 +79,8 @@ def _encode(data: dict[str, Any]) -> bytes:
 
 def _request(data: dict[str, Any]) -> InferenceRequest:
     if data.keys() - {"client", "model", "messages", "format", "options", "think",
-                      "protocol_version", "expected_execution_policy"}:
+                      "protocol_version", "expected_execution_policy",
+                      "expected_model_digest", "require_model_identity"}:
         raise InvalidRequest("Unsupported request field")
     model, messages, output_format = data.get("model"), data.get("messages"), data.get("format")
     if not isinstance(model, str) or not isinstance(messages, list):
@@ -93,7 +96,8 @@ def _request(data: dict[str, Any]) -> InferenceRequest:
     if output_format is not None and output_format != "json" and not isinstance(output_format, dict):
         raise ValueError("Invalid output format")
     return InferenceRequest(
-        model, tuple(parsed), output_format, data.get("options"), data.get("think")
+        model, tuple(parsed), output_format, data.get("options"), data.get("think"),
+        data.get("expected_model_digest"), data.get("require_model_identity", False),
     )
 
 
@@ -112,7 +116,11 @@ def _validate_policy(request: InferenceRequest, config: Configuration) -> None:
 def _contract(config: Configuration) -> dict[str, Any]:
     return {
         "protocol_version": PROTOCOL_VERSION,
-        "capabilities": [*CAPABILITIES, _RESERVATION_CAPABILITY, _EXECUTION_POLICY_CAPABILITY],
+        "capabilities": [
+            *CAPABILITIES, _RESERVATION_CAPABILITY, _EXECUTION_POLICY_CAPABILITY,
+            _MODEL_IDENTITY_CAPABILITY,
+        ],
+        "expected_model_digest": config.expected_model_digest,
         "execution_policy": config.execution_policy.options(),
         "reservation_max_seconds": config.reservation_max_seconds,
         "supported_options": sorted(SUPPORTED_OPTIONS),
@@ -231,7 +239,8 @@ class _Handler(socketserver.StreamRequestHandler):
                 raise ValueError("Invalid client label")
             if (
                 (data.get("options") is not None or data.get("think") is not None
-                 or "protocol_version" in data or "expected_execution_policy" in data)
+                 or "protocol_version" in data or "expected_execution_policy" in data
+                 or "expected_model_digest" in data or "require_model_identity" in data)
                 and (not negotiated or data.get("protocol_version") != PROTOCOL_VERSION)
             ):
                 raise InvalidRequest("Extended contract requires negotiation")
@@ -262,9 +271,14 @@ class _Handler(socketserver.StreamRequestHandler):
                 "request_id": response.request_id,
                 "queue_duration_ms": response.queue_duration_ms,
                 "inference_duration_ms": response.inference_duration_ms,
+                "model_digest": response.model_digest,
+                "ollama_version": response.ollama_version,
             }
             encoded = _encode(reply)
-        except (QueueFull, QueueExpired, CoordinatorUnavailable) as exc:
+        except (
+            QueueFull, QueueExpired, CoordinatorUnavailable,
+            ModelIdentityRejected, ModelIdentityUnverified,
+        ) as exc:
             encoded = _encode({"ok": False, "error": type(exc).__name__})
         except (TypeError, ValueError, UnicodeError):
             error = "InferenceFailed" if submitted else "InvalidRequest"
@@ -375,12 +389,17 @@ class CoordinatorClient:
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
             "format": request.format,
         }
+        identity_required = request.require_model_identity or request.expected_model_digest is not None
         extended = (
             require_response_metadata or request.options is not None or request.think is not None
-            or expected_execution_policy is not None
+            or expected_execution_policy is not None or identity_required
         )
         if extended:
             data["protocol_version"] = PROTOCOL_VERSION
+            if identity_required:
+                data["require_model_identity"] = True
+                if request.expected_model_digest is not None:
+                    data["expected_model_digest"] = request.expected_model_digest
             if expected_execution_policy is not None:
                 data["expected_execution_policy"] = dict(expected_execution_policy)
             if request.options is not None:
@@ -406,6 +425,7 @@ class CoordinatorClient:
                             or not all(item in capabilities for item in CAPABILITIES)
                             or (expected_execution_policy is not None
                                 and _EXECUTION_POLICY_CAPABILITY not in capabilities)
+                            or (identity_required and _MODEL_IDENTITY_CAPABILITY not in capabilities)
                         ):
                             raise InvalidRequest("Coordinator contract incompatible")
                     connection.sendall(payload)
@@ -418,6 +438,10 @@ class CoordinatorClient:
             error = reply.get("error")
             if error == "InvalidRequest":
                 raise InvalidRequest("Coordinator rejected request before dispatch")
+            if error == "ModelIdentityRejected":
+                raise ModelIdentityRejected("Model identity rejected before dispatch")
+            if error == "ModelIdentityUnverified":
+                raise ModelIdentityUnverified("Dispatched result identity unverified; do not replay")
             if error == "QueueFull":
                 raise QueueFull("Inference queue is full")
             if error == "QueueExpired":
@@ -436,12 +460,27 @@ class CoordinatorClient:
             or reply.get("inference_duration_ms") is None
         ):
             raise LocalAIError("Missing negotiated response metadata; do not replay")
+        digest = _optional_string(reply, "model_digest")
+        version = _optional_string(reply, "ollama_version")
+        if identity_required or digest is not None or version is not None:
+            try:
+                if (
+                    digest is None or version is None or not version.strip()
+                    or normalize_digest(digest) != digest
+                    or (request.expected_model_digest is not None
+                        and digest != request.expected_model_digest)
+                    or model != request.model
+                ):
+                    raise ValueError("Incomplete or mismatched model identity")
+            except ValueError as exc:
+                raise ModelIdentityUnverified("Response identity unverified; do not replay") from exc
         return InferenceResponse(
             model, content, _optional_tokens(reply, "prompt_tokens"),
             _optional_tokens(reply, "completion_tokens"),
             _optional_string(reply, "done_reason"), _optional_string(reply, "request_id"),
             _optional_duration(reply, "queue_duration_ms"),
             _optional_duration(reply, "inference_duration_ms"),
+            digest, version,
         )
 
 

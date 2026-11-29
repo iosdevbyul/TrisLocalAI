@@ -185,13 +185,15 @@ class RequestQueue:
                 started = monotonic()
                 try:
                     response = self._engine.infer(job.request)
-                    if job.request.require_model_identity or job.request.expected_model_digest:
-                        if (
+                    if (
+                        (job.request.require_model_identity or job.request.expected_model_digest)
+                        and (
                             not response.model_digest or not response.ollama_version
                             or (job.request.expected_model_digest is not None
                                 and response.model_digest != job.request.expected_model_digest)
-                        ):
-                            raise ModelIdentityUnverified("Missing or mismatched model identity")
+                        )
+                    ):
+                        raise ModelIdentityUnverified("Missing or mismatched model identity")
                 except ModelIdentityRejected as exc:
                     self.diagnostics.finished(job.request_id, "rejected", type(exc).__name__)
                     job.future.set_exception(exc)
