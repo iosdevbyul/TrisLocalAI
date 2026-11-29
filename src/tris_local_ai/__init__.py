@@ -9,8 +9,8 @@ from .request_queue import CoordinatorUnavailable, QueueExpired, QueueFull
 __all__ = [
     "AIEngine",
     "Configuration",
-    "ExecutionTimedOut",
     "CoordinatorUnavailable",
+    "ExecutionTimedOut",
     "InferenceRequest",
     "InferenceResponse",
     "InvalidRequest",

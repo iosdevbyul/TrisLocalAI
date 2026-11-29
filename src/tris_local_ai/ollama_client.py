@@ -8,8 +8,8 @@ from urllib.request import Request, urlopen
 
 from .configuration import Configuration
 from .engine import InferenceRequest, InferenceResponse
-from .execution_deadline import execution_deadline, remaining_timeout
 from .exceptions import ExecutionTimedOut, HTTPError, InvalidRequest, ProtocolError, TransportError
+from .execution_deadline import execution_deadline, remaining_timeout
 from .model_identity import (
     ModelIdentity,
     ModelIdentityRejected,
