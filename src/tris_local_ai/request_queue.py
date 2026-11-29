@@ -1,4 +1,7 @@
 """Bounded FIFO admission with one inference worker."""
+import json
+import math
+import os
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import asdict, replace
@@ -10,7 +13,8 @@ from typing import NamedTuple
 
 from .diagnostics import Diagnostics
 from .engine import AIEngine, InferenceRequest, InferenceResponse
-from .exceptions import LocalAIError
+from .exceptions import InvalidRequest, LocalAIError
+from .reservation import Reservation
 from .resource_manager import AdmissionDecision
 from .retry_policy import RetryPolicy
 
@@ -35,6 +39,15 @@ class _Job(NamedTuple):
     submitted: float
 
 
+class _ReservationJob(NamedTuple):
+    reservation: Reservation
+    future: Future[None]
+    deadline: float
+    request_id: str
+    client: str
+    workload: str
+
+
 class RequestQueue:
     def __init__(
         self, engine: AIEngine, max_pending: int = 32,
@@ -42,7 +55,14 @@ class RequestQueue:
         queue_timeout: float = 1800.0, poll_seconds: float = 1.0,
         journal: Path | None = None,
         journal_max_bytes: int = 10 * 1024**2, journal_backups: int = 3,
+        reservation_max_seconds: float = 3600.0,
+        reservation_marker: Path | None = None,
     ) -> None:
+        if not math.isfinite(reservation_max_seconds) or reservation_max_seconds <= 0:
+            raise ValueError("Invalid reservation duration")
+        self._reservation_max_seconds = reservation_max_seconds
+        self._reservation_marker = reservation_marker
+        self._reservation_clients: set[str] = set()
         if max_pending < 1:
             raise ValueError("max_pending must be positive")
         self.diagnostics = Diagnostics(
@@ -53,7 +73,7 @@ class RequestQueue:
         self._queue_timeout = queue_timeout
         self._poll_seconds = poll_seconds
         self._retry = RetryPolicy()
-        self._queue: Queue[_Job | None] = Queue(maxsize=max_pending)
+        self._queue: Queue[_Job | _ReservationJob | None] = Queue(maxsize=max_pending)
         self._guard = Lock()
         self._closed = False
         self._halted = False
@@ -66,6 +86,8 @@ class RequestQueue:
         with self._guard:
             if self._closed or self._halted:
                 raise CoordinatorUnavailable("Coordinator is not accepting inference")
+            if client in self._reservation_clients:
+                raise InvalidRequest("Client already has a pending or active reservation")
             future: Future[InferenceResponse] = Future()
             submitted = monotonic()
             request_id = self.diagnostics.submitted(client, request.model)
@@ -77,6 +99,57 @@ class RequestQueue:
                 self.diagnostics.finished(request_id, "rejected", "QueueFull")
                 raise QueueFull("Inference queue is full") from exc
             return future
+
+    def reserve(self, client: str, workload: str) -> Reservation:
+        with self._guard:
+            if self._closed or self._halted:
+                raise CoordinatorUnavailable("Coordinator is not accepting work")
+            if client in self._reservation_clients:
+                raise InvalidRequest("Client already has a pending or active reservation")
+            if not isinstance(workload, str) or not 1 <= len(workload) <= 80:
+                raise InvalidRequest("Invalid workload label")
+            request_id = self.diagnostics.submitted(
+                client, "", kind="external_compute", workload=workload,
+            )
+            reservation = Reservation(request_id, self._reservation_max_seconds)
+            try:
+                self._queue.put_nowait(_ReservationJob(
+                    reservation, reservation.granted, monotonic() + self._queue_timeout,
+                    request_id, client, workload,
+                ))
+            except Full as exc:
+                self.diagnostics.finished(request_id, "rejected", "QueueFull")
+                raise QueueFull("Compute queue is full") from exc
+            self._reservation_clients.add(client)
+            return reservation
+
+    def _execute_reservation(self, job: _ReservationJob) -> None:
+        reservation = job.reservation
+        marker = self._reservation_marker
+        try:
+            if marker is not None:
+                fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump({"request_id": job.request_id, "client": job.client,
+                               "workload": job.workload}, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            reservation.granted.set_result(None)
+            if not reservation.wait():
+                raise CoordinatorUnavailable("External compute outcome unknown")
+            if marker is not None:
+                marker.unlink()
+        except Exception as exc:  # noqa: BLE001 - no new work on unknown completion.
+            with self._guard:
+                self._halted = True
+            self.diagnostics.finished(job.request_id, "failed", type(exc).__name__)
+            error = CoordinatorUnavailable("External compute outcome unknown")
+            if not reservation.granted.done():
+                reservation.granted.set_exception(error)
+            reservation.completed.set_exception(error)
+        else:
+            self.diagnostics.finished(job.request_id, "completed")
+            reservation.completed.set_result(None)
 
     def _run(self) -> None:
         while True:
@@ -101,6 +174,9 @@ class RequestQueue:
                     job.future.set_exception(CoordinatorUnavailable("Inference outcome unknown"))
                     continue
                 self.diagnostics.state(job.request_id, "running")
+                if isinstance(job, _ReservationJob):
+                    self._execute_reservation(job)
+                    continue
                 started = monotonic()
                 try:
                     response = self._engine.infer(job.request)
@@ -123,9 +199,12 @@ class RequestQueue:
                     )
                     job.future.set_result(response)
             finally:
+                if isinstance(job, _ReservationJob):
+                    with self._guard:
+                        self._reservation_clients.discard(job.client)
                 self._queue.task_done()
 
-    def _await_admission(self, job: _Job) -> bool:
+    def _await_admission(self, job: _Job | _ReservationJob) -> bool:
         failures = 0
         self.diagnostics.state(job.request_id, "waiting_resources")
         while not job.future.cancelled():

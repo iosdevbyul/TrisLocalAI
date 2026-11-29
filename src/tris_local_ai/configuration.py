@@ -32,6 +32,7 @@ class Configuration:
     journal_backups: int = 3
     max_context_tokens: int = 8192
     max_prediction_tokens: int = 4096
+    reservation_max_seconds: float = 3600.0
 
     @classmethod
     def load(cls) -> "Configuration":
@@ -47,7 +48,7 @@ class Configuration:
             "min_available_memory_bytes", "max_cpu_percent", "max_swap_percent",
             "resource_poll_seconds", "macos_high_swap_min_available_bytes",
             "journal_max_bytes", "journal_backups",
-            "max_context_tokens", "max_prediction_tokens",
+            "max_context_tokens", "max_prediction_tokens", "reservation_max_seconds",
         }
         for key, value in values.items():
             if key not in allowed:
@@ -61,6 +62,12 @@ class Configuration:
         return cls(state_dir=directory, **values)
 
     def __post_init__(self) -> None:
+        if (
+            type(self.reservation_max_seconds) not in (int, float)
+            or not math.isfinite(self.reservation_max_seconds)
+            or self.reservation_max_seconds <= 0
+        ):
+            raise ValueError("Invalid reservation duration")
         if any(
             type(value) is not int or value < 1
             for value in (self.max_context_tokens, self.max_prediction_tokens)

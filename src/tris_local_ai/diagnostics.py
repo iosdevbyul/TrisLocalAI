@@ -27,6 +27,8 @@ class RequestRecord:
     admission_warnings: tuple[str, ...] = ()
     admission_block_counts: dict[str, int] = field(default_factory=dict)
     admission_last_resources: dict[str, Any] | None = None
+    kind: str = "inference"
+    workload: str | None = None
 
     def snapshot(self, now: float) -> dict[str, Any]:
         result = asdict(self)
@@ -55,10 +57,15 @@ class Diagnostics:
         self._history: deque[RequestRecord] = deque(maxlen=history_size)
         self._counts: dict[str, int] = {}
 
-    def submitted(self, client: str, model: str) -> str:
+    def submitted(
+        self, client: str, model: str, *, kind: str = "inference",
+        workload: str | None = None,
+    ) -> str:
         request_id = uuid4().hex
         with self._lock:
-            self._live[request_id] = RequestRecord(request_id, client, model, monotonic())
+            self._live[request_id] = RequestRecord(
+                request_id, client, model, monotonic(), kind=kind, workload=workload,
+            )
         return request_id
 
     def state(self, request_id: str, state: str) -> None:
