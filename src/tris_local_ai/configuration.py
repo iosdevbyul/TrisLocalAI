@@ -5,6 +5,9 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .execution_policy import ExecutionPolicy
+from .model_identity import normalize_digest
+
 
 def _state_dir() -> Path:
     return Path(os.environ.get(
@@ -32,6 +35,15 @@ class Configuration:
     journal_backups: int = 3
     max_context_tokens: int = 8192
     max_prediction_tokens: int = 4096
+    reservation_max_seconds: float = 3600.0
+    ollama_num_thread: int | None = None
+    ollama_num_gpu: int | None = None
+    expected_model_digest: str | None = None
+    telemetry_interval_seconds: float = 2.0
+
+    @property
+    def execution_policy(self) -> ExecutionPolicy:
+        return ExecutionPolicy(self.ollama_num_thread, self.ollama_num_gpu)
 
     @classmethod
     def load(cls) -> "Configuration":
@@ -47,7 +59,9 @@ class Configuration:
             "min_available_memory_bytes", "max_cpu_percent", "max_swap_percent",
             "resource_poll_seconds", "macos_high_swap_min_available_bytes",
             "journal_max_bytes", "journal_backups",
-            "max_context_tokens", "max_prediction_tokens",
+            "max_context_tokens", "max_prediction_tokens", "reservation_max_seconds",
+            "ollama_num_thread", "ollama_num_gpu", "expected_model_digest",
+            "telemetry_interval_seconds",
         }
         for key, value in values.items():
             if key not in allowed:
@@ -56,11 +70,31 @@ class Configuration:
             valid = type(value) is type(default) or (
                 type(default) is float and type(value) is int
             )
+            if key in ("ollama_num_thread", "ollama_num_gpu"):
+                valid = type(value) is int
+            if key == "expected_model_digest":
+                valid = type(value) is str
             if not valid or (type(value) is float and not math.isfinite(value)):
                 raise ValueError(f"Invalid configuration value: {key}")
         return cls(state_dir=directory, **values)
 
     def __post_init__(self) -> None:
+        ExecutionPolicy(self.ollama_num_thread, self.ollama_num_gpu)
+        if (
+            type(self.telemetry_interval_seconds) not in (int, float)
+            or not 0 <= self.telemetry_interval_seconds <= 3600
+            or 0 < self.telemetry_interval_seconds < 0.5
+        ):
+            raise ValueError("Invalid telemetry interval")
+        if self.expected_model_digest is not None:
+            object.__setattr__(self, "expected_model_digest",
+                               normalize_digest(self.expected_model_digest))
+        if (
+            type(self.reservation_max_seconds) not in (int, float)
+            or not math.isfinite(self.reservation_max_seconds)
+            or self.reservation_max_seconds <= 0
+        ):
+            raise ValueError("Invalid reservation duration")
         if any(
             type(value) is not int or value < 1
             for value in (self.max_context_tokens, self.max_prediction_tokens)
@@ -80,6 +114,9 @@ class Configuration:
             raise ValueError("Invalid resource percentage")
         if not self.model.strip():
             raise ValueError("Model cannot be empty")
-        if self.request_timeout <= 0 or self.queue_timeout <= 0:
+        if (
+            not math.isfinite(self.request_timeout) or not math.isfinite(self.queue_timeout)
+            or self.request_timeout <= 0 or self.queue_timeout <= 0
+        ):
             raise ValueError("Timeouts must be positive")
         object.__setattr__(self, "state_dir", self.state_dir.expanduser().resolve())

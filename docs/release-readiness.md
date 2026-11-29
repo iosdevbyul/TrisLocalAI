@@ -76,3 +76,51 @@ confirmation that the external engine is idle.
 - Extended operation and actual resource limits reviewed; baseline 9-minute
   soak is not sufficient evidence for an unattended 24-hour deployment.
 - Explicit release approval, then version bump, CI, immutable tag and release.
+
+## External compute acceptance and recovery
+
+Before shutdown, upgrade or rollback, pause all callers and confirm both the
+live queue and external workloads (including descendants) are idle. The
+reservation marker is created before the grant is sent and removed only on
+explicit acknowledged completion. The server does not infer completion from
+PID disappearance, timeout or disconnect. A crash during an active external
+reservation requires independent operator verification of both Ollama and
+external compute before recovery:
+
+    tris-local-ai recover --confirm-ollama-idle --confirm-external-compute-idle
+
+Never run this command just because a timeout elapsed. Do not downgrade across
+an unresolved marker. The coordinator cannot stop or observe arbitrary
+external workers; recovery confirmation is a trusted operator assertion.
+
+The initial exclusive policy prevents overlap only for cooperating clients.
+Real target-host validation with bounded external work, concurrent inference,
+normal release, and isolated failure/recovery is required before enabling it
+in production. Existing inference-only clients remain supported.
+
+## Model identity acceptance
+
+Use a complete digest from Ollama's /api/tags and explicitly require model
+identity in a real chat request. Verify returned digest/version and journal
+metadata. Try a different valid digest and confirm zero chat dispatches and
+a healthy coordinator. Never change or pull a model during active production
+work to simulate post-dispatch mismatch; use the fake transport tests.
+A pinned operator configuration requires a coordinated restart.
+
+## Execution deadline acceptance
+
+Use fake-engine tests for active timeout, a late successful engine return, and
+queued inference/external reservation rejection. Do not deliberately time out
+a live production inference merely to verify this path. On the target host,
+verify a successful bounded request and its diagnostic limit. Timeout does
+not prove Ollama stopped. Recover only after independently verifying idle work.
+
+## Resource telemetry acceptance
+
+For a successful real inference and an external compute reservation, inspect
+resource_telemetry in status history and the journal; match the request ID.
+Check scope=host, sample counts/errors, observed extrema, and closed status.
+Verify provider timing units and missing-field handling. On a target host
+with high swap, inspect telemetry during bounded workloads before increasing
+concurrency or resource ceilings. Samples are not peak guarantees and cannot
+prove per-process attribution or safe 24/7 operation.

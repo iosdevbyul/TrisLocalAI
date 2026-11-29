@@ -27,6 +27,13 @@ class RequestRecord:
     admission_warnings: tuple[str, ...] = ()
     admission_block_counts: dict[str, int] = field(default_factory=dict)
     admission_last_resources: dict[str, Any] | None = None
+    kind: str = "inference"
+    workload: str | None = None
+    model_digest: str | None = None
+    ollama_version: str | None = None
+    execution_timeout_seconds: float | None = None
+    resource_telemetry: dict[str, Any] | None = None
+    provider_timings_ns: dict[str, int] | None = None
 
     def snapshot(self, now: float) -> dict[str, Any]:
         result = asdict(self)
@@ -55,10 +62,16 @@ class Diagnostics:
         self._history: deque[RequestRecord] = deque(maxlen=history_size)
         self._counts: dict[str, int] = {}
 
-    def submitted(self, client: str, model: str) -> str:
+    def submitted(
+        self, client: str, model: str, *, kind: str = "inference",
+        workload: str | None = None, execution_timeout_seconds: float | None = None,
+    ) -> str:
         request_id = uuid4().hex
         with self._lock:
-            self._live[request_id] = RequestRecord(request_id, client, model, monotonic())
+            self._live[request_id] = RequestRecord(
+                request_id, client, model, monotonic(), kind=kind, workload=workload,
+                execution_timeout_seconds=execution_timeout_seconds,
+            )
         return request_id
 
     def state(self, request_id: str, state: str) -> None:
@@ -81,11 +94,19 @@ class Diagnostics:
                 counts = record.admission_block_counts
                 counts[reason] = counts.get(reason, 0) + 1
 
+    def telemetry(self, request_id: str, summary: dict[str, Any]) -> None:
+        with self._lock:
+            record = self._live.get(request_id)
+            if record is not None:
+                record.resource_telemetry = summary
+
     def finished(
         self, request_id: str, state: str, error: str | None = None,
         prompt_tokens: int | None = None, completion_tokens: int | None = None,
         done_reason: str | None = None,
-    ) -> None:
+        model_digest: str | None = None, ollama_version: str | None = None,
+        provider_timings_ns: dict[str, int] | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
             record = self._live.pop(request_id)
             record.state = state
@@ -94,9 +115,13 @@ class Diagnostics:
             record.prompt_tokens = prompt_tokens
             record.completion_tokens = completion_tokens
             record.done_reason = done_reason
+            record.model_digest = model_digest
+            record.ollama_version = ollama_version
+            record.provider_timings_ns = provider_timings_ns
             self._history.append(record)
             self._counts[state] = self._counts.get(state, 0) + 1
             self._persist(record)
+            return record.resource_telemetry
 
     def _persist(self, record: RequestRecord) -> None:
         if self._journal is None:

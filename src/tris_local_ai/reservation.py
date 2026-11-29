@@ -1,0 +1,42 @@
+"""Cooperative exclusive external compute grant. No work is executed here."""
+from concurrent.futures import Future
+from threading import Event, Lock
+from time import monotonic
+
+
+class Reservation:
+    def __init__(self, request_id: str, max_seconds: float) -> None:
+        self.request_id = request_id
+        self.max_seconds = max_seconds
+        self.granted: Future[None] = Future()
+        self.completed: Future[None] = Future()
+        self._event = Event()
+        self._lock = Lock()
+        self._released = False
+        self._deadline = 0.0
+
+    def activate(self) -> None:
+        with self._lock:
+            self._deadline = monotonic() + self.max_seconds
+        self.granted.set_result(None)
+
+    @property
+    def deadline(self) -> float:
+        with self._lock:
+            return self._deadline
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.deadline - monotonic())
+
+    def finish(self, *, released: bool) -> None:
+        # Disconnect, timeout and explicit release race; first outcome wins.
+        with self._lock:
+            if not self._event.is_set():
+                self._released = released and monotonic() < self._deadline
+                self._event.set()
+
+    def wait(self) -> bool:
+        if not self._event.wait(max(0.0, self._deadline - monotonic())):
+            self.finish(released=False)
+        with self._lock:
+            return self._released
