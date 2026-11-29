@@ -40,6 +40,17 @@ The call is synchronous. QueueFull and QueueExpired indicate admission failure;
 CoordinatorUnavailable or other LocalAIError may indicate uncertain inference
 outcome. Do not automatically retry uncertain outcomes or fall back to direct
 Ollama. No streaming or arbitrary generation options in the shared contract.
+
+Protocol v2 supports optional temperature, seed, num_ctx, num_predict, top_p,
+top_k, repeat_penalty and top-level think. Extended requests negotiate on the
+same IPC connection before submission; old clients remain supported. The
+coordinator permits its configured model and rejects explicit context or
+prediction limits above its operator-configured ceilings (8192 and 4096 by
+default). These ceilings are provisional, not measured memory reservations.
+The existing resource gate, global timeouts and keep-alive remain in force.
+Responses expose raw optional done_reason, coordinator request_id and measured
+queue/inference durations in milliseconds. Missing upstream metadata remains
+None. The shared API remains chat-only. No automatic inference retry.
 Use matching configuration and pin the dependency to an approved revision.
 
 The isolated fault-validation command uses a fake engine and does not interrupt
