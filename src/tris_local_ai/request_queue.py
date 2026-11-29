@@ -1,7 +1,7 @@
 """Bounded FIFO admission with one inference worker."""
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from queue import Full, Queue
 from threading import Lock, Thread
@@ -32,6 +32,7 @@ class _Job(NamedTuple):
     future: Future[InferenceResponse]
     deadline: float
     request_id: str
+    submitted: float
 
 
 class RequestQueue:
@@ -66,10 +67,11 @@ class RequestQueue:
             if self._closed or self._halted:
                 raise CoordinatorUnavailable("Coordinator is not accepting inference")
             future: Future[InferenceResponse] = Future()
+            submitted = monotonic()
             request_id = self.diagnostics.submitted(client, request.model)
             try:
                 self._queue.put_nowait(
-                    _Job(request, future, monotonic() + self._queue_timeout, request_id)
+                    _Job(request, future, submitted + self._queue_timeout, request_id, submitted)
                 )
             except Full as exc:
                 self.diagnostics.finished(request_id, "rejected", "QueueFull")
@@ -99,6 +101,7 @@ class RequestQueue:
                     job.future.set_exception(CoordinatorUnavailable("Inference outcome unknown"))
                     continue
                 self.diagnostics.state(job.request_id, "running")
+                started = monotonic()
                 try:
                     response = self._engine.infer(job.request)
                 except Exception as exc:  # noqa: BLE001 - fail closed for any engine error.
@@ -107,9 +110,16 @@ class RequestQueue:
                     self.diagnostics.finished(job.request_id, "failed", type(exc).__name__)
                     job.future.set_exception(exc)
                 else:
+                    finished = monotonic()
+                    response = replace(
+                        response, request_id=job.request_id,
+                        queue_duration_ms=(started - job.submitted) * 1000,
+                        inference_duration_ms=(finished - started) * 1000,
+                    )
                     self.diagnostics.finished(
                         job.request_id, "completed", prompt_tokens=response.prompt_tokens,
                         completion_tokens=response.completion_tokens,
+                        done_reason=response.done_reason,
                     )
                     job.future.set_result(response)
             finally:

@@ -22,6 +22,7 @@ class RequestRecord:
     error: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    done_reason: str | None = None
     admission_reasons: tuple[str, ...] = ()
     admission_warnings: tuple[str, ...] = ()
     admission_block_counts: dict[str, int] = field(default_factory=dict)
@@ -83,6 +84,7 @@ class Diagnostics:
     def finished(
         self, request_id: str, state: str, error: str | None = None,
         prompt_tokens: int | None = None, completion_tokens: int | None = None,
+        done_reason: str | None = None,
     ) -> None:
         with self._lock:
             record = self._live.pop(request_id)
@@ -91,6 +93,7 @@ class Diagnostics:
             record.error = error
             record.prompt_tokens = prompt_tokens
             record.completion_tokens = completion_tokens
+            record.done_reason = done_reason
             self._history.append(record)
             self._counts[state] = self._counts.get(state, 0) + 1
             self._persist(record)
