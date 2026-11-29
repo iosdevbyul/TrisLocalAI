@@ -134,7 +134,7 @@ class RequestQueue:
                                "workload": job.workload}, stream)
                     stream.flush()
                     os.fsync(stream.fileno())
-            reservation.granted.set_result(None)
+            reservation.activate()
             if not reservation.wait():
                 raise CoordinatorUnavailable("External compute outcome unknown")
             if marker is not None:
@@ -146,9 +146,13 @@ class RequestQueue:
             error = CoordinatorUnavailable("External compute outcome unknown")
             if not reservation.granted.done():
                 reservation.granted.set_exception(error)
+            with self._guard:
+                self._reservation_clients.discard(job.client)
             reservation.completed.set_exception(error)
         else:
             self.diagnostics.finished(job.request_id, "completed")
+            with self._guard:
+                self._reservation_clients.discard(job.client)
             reservation.completed.set_result(None)
 
     def _run(self) -> None:
@@ -199,7 +203,7 @@ class RequestQueue:
                     )
                     job.future.set_result(response)
             finally:
-                if isinstance(job, _ReservationJob):
+                if isinstance(job, _ReservationJob) and not job.reservation.completed.done():
                     with self._guard:
                         self._reservation_clients.discard(job.client)
                 self._queue.task_done()

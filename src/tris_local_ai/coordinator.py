@@ -6,8 +6,11 @@ import os
 import signal
 import socket
 import socketserver
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
+from threading import Lock
 from typing import Any, Protocol, cast
 
 from .configuration import Configuration
@@ -34,6 +37,18 @@ from .resource_manager import ResourceManager, sample_resources
 from .shared_process_lock import SharedProcessLock, private_state_dir
 
 _MAX_FRAME = 2 * 1024 * 1024
+_RESERVATION_CAPABILITY = "external_compute_reservation"
+_local_guard = Lock()
+_local_reservations: set[Path] = set()
+
+
+def _after_fork() -> None:
+    # Retain inherited reservation restrictions, but not a possibly locked mutex.
+    global _local_guard
+    _local_guard = Lock()
+
+
+os.register_at_fork(after_in_child=_after_fork)
 
 
 class _Readable(Protocol):
@@ -94,7 +109,8 @@ def _validate_policy(request: InferenceRequest, config: Configuration) -> None:
 def _contract(config: Configuration) -> dict[str, Any]:
     return {
         "protocol_version": PROTOCOL_VERSION,
-        "capabilities": list(CAPABILITIES),
+        "capabilities": [*CAPABILITIES, _RESERVATION_CAPABILITY],
+        "reservation_max_seconds": config.reservation_max_seconds,
         "supported_options": sorted(SUPPORTED_OPTIONS),
         "model": config.model,
         "max_context_tokens": config.max_context_tokens,
@@ -145,6 +161,40 @@ class _Server(socketserver.ThreadingUnixStreamServer):
 
 
 class _Handler(socketserver.StreamRequestHandler):
+    def _reserve(self, server: _Server, data: dict[str, Any]) -> None:
+        if data.keys() != {"operation", "protocol_version", "client", "workload"}:
+            raise InvalidRequest("Invalid reservation request")
+        client, workload = data["client"], data["workload"]
+        if not isinstance(client, str) or not 1 <= len(client) <= 80:
+            raise InvalidRequest("Invalid client label")
+        if not isinstance(workload, str) or not 1 <= len(workload) <= 80:
+            raise InvalidRequest("Invalid workload label")
+        reservation = server.queue.reserve(client, workload)
+        try:
+            try:
+                reservation.granted.result(timeout=server.config.queue_timeout)
+            except TimeoutError:
+                if reservation.granted.cancel():
+                    raise QueueExpired("Reservation queue deadline expired") from None
+                reservation.granted.result()
+            self.request.settimeout(reservation.max_seconds)
+            self.wfile.write(_encode({
+                "ok": True, "request_id": reservation.request_id,
+                "max_seconds": reservation.max_seconds,
+            }))
+            try:
+                release = _read(self.rfile)
+            except (OSError, TypeError, ValueError) as exc:
+                raise CoordinatorUnavailable("External compute outcome unknown") from exc
+            if release != {"operation": "release_compute"}:
+                raise CoordinatorUnavailable("External compute outcome unknown")
+            reservation.finish(released=True)
+            reservation.completed.result()
+            self.wfile.write(_encode({"ok": True, "released": True}))
+        finally:
+            if not reservation.granted.cancel():
+                reservation.finish(released=False)
+
     def handle(self) -> None:
         server = cast(_Server, self.server)
         self.request.settimeout(5.0)
@@ -163,6 +213,11 @@ class _Handler(socketserver.StreamRequestHandler):
                 if isinstance(server.engine, ModelLifecycleManager):
                     status["lifecycle"] = asdict(server.engine.snapshot())
                 self.wfile.write(_encode({"ok": True, "status": status}))
+                return
+            if data.get("operation") == "reserve_compute":
+                if not negotiated or data.get("protocol_version") != PROTOCOL_VERSION:
+                    raise InvalidRequest("Reservation requires negotiation")
+                self._reserve(server, data)
                 return
             client = data.get("client", "anonymous")
             if not isinstance(client, str) or not 1 <= len(client) <= 80:
@@ -233,9 +288,77 @@ class CoordinatorClient:
             raise LocalAIError("Status unavailable")
         return status
 
+    @contextmanager
+    def reserve_compute(self, workload: str) -> Iterator[str]:
+        """Grant exclusive cooperative work; only normal exit asserts completion."""
+        key = _path(self._config)
+        owner = os.getpid()
+        with _local_guard:
+            if key in _local_reservations:
+                raise InvalidRequest("Nested or concurrent reservation in this process")
+            _local_reservations.add(key)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(self._config.queue_timeout + 10)
+                try:
+                    connection.connect(str(key))
+                    connection.sendall(_encode({"operation": "negotiate"}))
+                except OSError as exc:
+                    raise CoordinatorUnavailable("Reservation connection failed") from exc
+                with connection.makefile("rb") as stream:
+                    try:
+                        contract = _read(stream)
+                        caps = contract.get("capabilities")
+                        if (
+                            contract.get("ok") is not True
+                            or contract.get("protocol_version") != PROTOCOL_VERSION
+                            or not isinstance(caps, list)
+                            or _RESERVATION_CAPABILITY not in caps
+                        ):
+                            raise InvalidRequest("Coordinator lacks compute reservation")
+                        connection.sendall(_encode({
+                            "operation": "reserve_compute", "protocol_version": PROTOCOL_VERSION,
+                            "client": self._client, "workload": workload,
+                        }))
+                        grant = _read(stream)
+                    except InvalidRequest:
+                        raise
+                    except (OSError, TypeError, ValueError) as exc:
+                        raise CoordinatorUnavailable("Reservation IPC outcome unknown") from exc
+                    if grant.get("ok") is not True:
+                        error = grant.get("error")
+                        if error == "QueueFull":
+                            raise QueueFull("Compute queue is full")
+                        if error == "QueueExpired":
+                            raise QueueExpired("Reservation queue deadline expired")
+                        if error == "InvalidRequest":
+                            raise InvalidRequest("Reservation rejected")
+                        raise CoordinatorUnavailable("Reservation unavailable")
+                    identifier = grant.get("request_id")
+                    if not isinstance(identifier, str) or not identifier:
+                        raise CoordinatorUnavailable("Invalid reservation grant")
+                    # Body exceptions propagate unchanged; disconnect is fail-closed.
+                    yield identifier
+                    if os.getpid() != owner:
+                        raise CoordinatorUnavailable("Forked process cannot release reservation")
+                    try:
+                        connection.settimeout(10)
+                        connection.sendall(_encode({"operation": "release_compute"}))
+                        if _read(stream) != {"ok": True, "released": True}:
+                            raise CoordinatorUnavailable("Reservation release not confirmed")
+                    except (OSError, TypeError, ValueError) as exc:
+                        raise CoordinatorUnavailable("Reservation release outcome unknown") from exc
+        finally:
+            if os.getpid() == owner:
+                with _local_guard:
+                    _local_reservations.discard(key)
+
     def infer(
         self, request: InferenceRequest, *, require_response_metadata: bool = False
     ) -> InferenceResponse:
+        with _local_guard:
+            if _path(self._config) in _local_reservations:
+                raise InvalidRequest("Inference inside a local compute reservation is forbidden")
         data: dict[str, Any] = {
             "client": self._client,
             "model": request.model,
@@ -312,9 +435,10 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
     with SharedProcessLock(directory):
         path = _path(config)
         marker = directory / "unclean-shutdown"
-        if marker.exists():
+        external_marker = directory / "external-compute-active"
+        if marker.exists() or external_marker.exists() or external_marker.is_symlink():
             raise CoordinatorUnavailable(
-                "Previous coordinator did not shut down cleanly; verify Ollama idle before recovery"
+                "Previous coordinator did not shut down cleanly; verify all compute idle before recovery"
             )
         if path.exists() or path.is_symlink():
             if not path.is_socket():
@@ -335,6 +459,8 @@ def serve(config: Configuration, engine: AIEngine | None = None) -> None:
             journal=directory / "diagnostics.jsonl",
             journal_max_bytes=config.journal_max_bytes,
             journal_backups=config.journal_backups,
+            reservation_max_seconds=config.reservation_max_seconds,
+            reservation_marker=external_marker,
         )
         clean = False
         try:
@@ -360,12 +486,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the local inference coordinator")
     parser.add_argument("command", choices=("serve", "status", "recover", "health"), nargs="?", default="serve")
     parser.add_argument("--confirm-ollama-idle", action="store_true")
+    parser.add_argument("--confirm-external-compute-idle", action="store_true")
     args = parser.parse_args()
     if args.command == "status":
         print(json.dumps(CoordinatorClient().status(), indent=2))
     elif args.command == "recover":
         print(json.dumps({"recovered": recover(
-            Configuration.load(), confirmed_idle=args.confirm_ollama_idle
+            Configuration.load(), confirmed_idle=args.confirm_ollama_idle,
+            confirmed_external_idle=args.confirm_external_compute_idle,
         )}))
     elif args.command == "health":
         status = CoordinatorClient().status()
