@@ -110,8 +110,10 @@ class OllamaClient:
             payload["keep_alive"] = keep_alive
         if request.format is not None:
             payload["format"] = request.format
-        if request.options is not None:
-            payload["options"] = dict(request.options)
+        options = dict(request.options or {})
+        options.update(self._config.execution_policy.options())
+        if options or request.options is not None:
+            payload["options"] = options
         if request.think is not None:
             payload["think"] = request.think
         result = self._call("/api/chat", payload)
@@ -129,6 +131,8 @@ class OllamaClient:
         payload: dict[str, Any] = {"model": model, "prompt": prompt, "stream": False}
         if format is not None:
             payload["format"] = format
+        if policy := self._config.execution_policy.options():
+            payload["options"] = policy
         result = self._call("/api/generate", payload)
         return self._response(result, _string(result, "response"))
 

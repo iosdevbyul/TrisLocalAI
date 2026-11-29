@@ -7,7 +7,7 @@ import select
 import signal
 import socket
 import socketserver
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -40,6 +40,7 @@ from .shared_process_lock import SharedProcessLock, private_state_dir
 
 _MAX_FRAME = 2 * 1024 * 1024
 _RESERVATION_CAPABILITY = "external_compute_reservation"
+_EXECUTION_POLICY_CAPABILITY = "execution_policy"
 _local_guard = Lock()
 _local_reservations: set[Path] = set()
 
@@ -76,7 +77,7 @@ def _encode(data: dict[str, Any]) -> bytes:
 
 def _request(data: dict[str, Any]) -> InferenceRequest:
     if data.keys() - {"client", "model", "messages", "format", "options", "think",
-                      "protocol_version"}:
+                      "protocol_version", "expected_execution_policy"}:
         raise InvalidRequest("Unsupported request field")
     model, messages, output_format = data.get("model"), data.get("messages"), data.get("format")
     if not isinstance(model, str) or not isinstance(messages, list):
@@ -111,7 +112,8 @@ def _validate_policy(request: InferenceRequest, config: Configuration) -> None:
 def _contract(config: Configuration) -> dict[str, Any]:
     return {
         "protocol_version": PROTOCOL_VERSION,
-        "capabilities": [*CAPABILITIES, _RESERVATION_CAPABILITY],
+        "capabilities": [*CAPABILITIES, _RESERVATION_CAPABILITY, _EXECUTION_POLICY_CAPABILITY],
+        "execution_policy": config.execution_policy.options(),
         "reservation_max_seconds": config.reservation_max_seconds,
         "supported_options": sorted(SUPPORTED_OPTIONS),
         "model": config.model,
@@ -229,10 +231,12 @@ class _Handler(socketserver.StreamRequestHandler):
                 raise ValueError("Invalid client label")
             if (
                 (data.get("options") is not None or data.get("think") is not None
-                 or "protocol_version" in data)
+                 or "protocol_version" in data or "expected_execution_policy" in data)
                 and (not negotiated or data.get("protocol_version") != PROTOCOL_VERSION)
             ):
                 raise InvalidRequest("Extended contract requires negotiation")
+            if "expected_execution_policy" in data:
+                server.config.execution_policy.require(data["expected_execution_policy"])
             request = _request(data)
             if isinstance(server.engine, ModelLifecycleManager):
                 _validate_policy(request, server.config)
@@ -359,7 +363,8 @@ class CoordinatorClient:
                     _local_reservations.discard(key)
 
     def infer(
-        self, request: InferenceRequest, *, require_response_metadata: bool = False
+        self, request: InferenceRequest, *, require_response_metadata: bool = False,
+        expected_execution_policy: Mapping[str, int] | None = None,
     ) -> InferenceResponse:
         with _local_guard:
             if _path(self._config) in _local_reservations:
@@ -372,9 +377,12 @@ class CoordinatorClient:
         }
         extended = (
             require_response_metadata or request.options is not None or request.think is not None
+            or expected_execution_policy is not None
         )
         if extended:
             data["protocol_version"] = PROTOCOL_VERSION
+            if expected_execution_policy is not None:
+                data["expected_execution_policy"] = dict(expected_execution_policy)
             if request.options is not None:
                 data["options"] = dict(request.options)
             if request.think is not None:
@@ -396,6 +404,8 @@ class CoordinatorClient:
                             or contract.get("protocol_version") != PROTOCOL_VERSION
                             or not isinstance(capabilities, list)
                             or not all(item in capabilities for item in CAPABILITIES)
+                            or (expected_execution_policy is not None
+                                and _EXECUTION_POLICY_CAPABILITY not in capabilities)
                         ):
                             raise InvalidRequest("Coordinator contract incompatible")
                     connection.sendall(payload)

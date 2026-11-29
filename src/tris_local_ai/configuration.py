@@ -5,6 +5,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .execution_policy import ExecutionPolicy
+
 
 def _state_dir() -> Path:
     return Path(os.environ.get(
@@ -33,6 +35,12 @@ class Configuration:
     max_context_tokens: int = 8192
     max_prediction_tokens: int = 4096
     reservation_max_seconds: float = 3600.0
+    ollama_num_thread: int | None = None
+    ollama_num_gpu: int | None = None
+
+    @property
+    def execution_policy(self) -> ExecutionPolicy:
+        return ExecutionPolicy(self.ollama_num_thread, self.ollama_num_gpu)
 
     @classmethod
     def load(cls) -> "Configuration":
@@ -49,6 +57,7 @@ class Configuration:
             "resource_poll_seconds", "macos_high_swap_min_available_bytes",
             "journal_max_bytes", "journal_backups",
             "max_context_tokens", "max_prediction_tokens", "reservation_max_seconds",
+            "ollama_num_thread", "ollama_num_gpu",
         }
         for key, value in values.items():
             if key not in allowed:
@@ -57,11 +66,14 @@ class Configuration:
             valid = type(value) is type(default) or (
                 type(default) is float and type(value) is int
             )
+            if key in ("ollama_num_thread", "ollama_num_gpu"):
+                valid = type(value) is int
             if not valid or (type(value) is float and not math.isfinite(value)):
                 raise ValueError(f"Invalid configuration value: {key}")
         return cls(state_dir=directory, **values)
 
     def __post_init__(self) -> None:
+        self.execution_policy
         if (
             type(self.reservation_max_seconds) not in (int, float)
             or not math.isfinite(self.reservation_max_seconds)
